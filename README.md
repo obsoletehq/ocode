@@ -2,6 +2,8 @@
 
 Headless coding agent harness written in Rust. Runs locally, edits the workspace directly, and streams its work as NDJSON.
 
+<img width="1344" height="336" alt="obsolete-banner2" src="https://github.com/user-attachments/assets/be8a9c7b-0fbd-450f-87e9-697236a0d6ed" />
+
 Two operating modes:
 
 - **`direct`** (default) — answers, edits, and verification happen in the current workspace. No branches, no reviewers, no PR prompts.
