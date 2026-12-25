@@ -709,12 +709,18 @@ mod tests {
     #[tokio::test]
     async fn timeout_kills_the_whole_process_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let mut req = request("sh -c 'sleep 60 & echo $!; wait'", dir.path());
-        req.timeout_ms = 300;
+        let pid_file = dir.path().join("pid");
+        let command = format!("sh -c 'sleep 60 & echo $! > {}; wait'", pid_file.display());
+        let mut req = request(&command, dir.path());
+        req.timeout_ms = 1500;
         req.kill_grace_ms = 200;
         let output = executor().run(req, None).await.unwrap();
         assert!(output.timed_out);
-        let pid: i32 = output.stdout.trim().parse().expect("child pid");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("child pid")
+            .trim()
+            .parse()
+            .expect("child pid");
         wait_until_dead(pid).await;
     }
 
