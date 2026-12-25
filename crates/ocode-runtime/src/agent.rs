@@ -21,6 +21,30 @@ pub const KEEP_MIN_CHARS_FOR_TRUNCATION: usize = 2048;
 
 const MAX_MENU_NUDGES: u32 = 2;
 const MENU_NUDGE: &str = "Do not end your turn with a menu of options. The user already told you what they want. Decide yourself, act with tools, and finish the task.";
+const TOOLS_NUDGE: &str = "You have tools for this. Call web_search or web_fetch to look it up now instead of answering from memory, then report what you found.";
+const REFUSAL_PHRASES: [&str; 11] = [
+    "i don't have",
+    "i do not have",
+    "i can't access",
+    "i cannot access",
+    "i can't browse",
+    "cannot browse",
+    "i can't check",
+    "i cannot check",
+    "can't look up",
+    "unable to access",
+    "no internet access",
+];
+const WEB_TOPICS: [&str; 6] = ["weather", "search", "web", "internet", "browse", "online"];
+
+/// Detects a reply that claims it cannot check something online although web tools are available.
+pub fn claims_it_cannot_look_things_up(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.to_ascii_lowercase();
+        REFUSAL_PHRASES.iter().any(|phrase| line.contains(phrase))
+            && WEB_TOPICS.iter().any(|topic| line.contains(topic))
+    })
+}
 
 /// Detects an assistant turn that stopped to ask the user to choose instead of acting.
 pub fn looks_like_decision_menu(text: &str) -> bool {
@@ -50,6 +74,22 @@ pub fn looks_like_decision_menu(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_to_use_web_tools_is_detected() {
+        assert!(claims_it_cannot_look_things_up(
+            "I can't check the weather directly, I don't have a weather tool."
+        ));
+        assert!(claims_it_cannot_look_things_up(
+            "I cannot access the internet from here."
+        ));
+        assert!(!claims_it_cannot_look_things_up(
+            "Tomorrow is rain at +3C, fetched from wttr.in."
+        ));
+        assert!(!claims_it_cannot_look_things_up(
+            "I don't have write access to that directory."
+        ));
+    }
 
     #[test]
     fn asks_user_for_input_catches_menus_and_questions() {
@@ -263,6 +303,18 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
             if !interactive && nudges < MAX_MENU_NUDGES && looks_like_decision_menu(&last_text) {
                 nudges += 1;
                 messages.push(Message::user(MENU_NUDGE));
+                continue;
+            }
+            let has_web_tools = tool_specs
+                .iter()
+                .any(|spec| spec.name == "web_search" || spec.name == "web_fetch");
+            if !interactive
+                && nudges < MAX_MENU_NUDGES
+                && has_web_tools
+                && claims_it_cannot_look_things_up(&last_text)
+            {
+                nudges += 1;
+                messages.push(Message::user(TOOLS_NUDGE));
                 continue;
             }
             let summary = if last_text.trim().is_empty() {

@@ -1529,3 +1529,56 @@ async fn run_writes_an_event_journal_for_each_task() {
         "journal lines must be json"
     );
 }
+#[tokio::test]
+async fn run_nudges_the_model_when_it_claims_it_cannot_search() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            Reply::sse(sse_text(
+                "I can't check the weather right now, I don't have a weather tool.",
+            ))
+        } else {
+            Reply::sse(sse_text("It is +3C and raining."))
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "weather by my ip"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = mock._requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected a second model call after the nudge"
+    );
+    let second = requests[1].to_string();
+    assert!(second.contains("web_search"), "{second}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("It is +3C and raining."),
+        "stdout: {stdout}"
+    );
+}
