@@ -151,11 +151,15 @@ pub fn append_rule(root: &Path, rule: &PermissionRule) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
+    let rendered = rule.render();
     let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    if text.lines().any(|line| line.trim() == rendered) {
+        return Ok(());
+    }
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str(&rule.render());
+    text.push_str(&rendered);
     text.push('\n');
     std::fs::write(&path, text).map_err(|error| error.to_string())
 }

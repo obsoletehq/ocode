@@ -155,7 +155,19 @@ impl PolicyEngine {
     }
 
     pub fn check_web_access(&self, domain: &str, allow_domains: &[String]) -> PolicyDecision {
+        self.check_web_access_for("web_fetch", domain, allow_domains)
+    }
+
+    pub fn check_web_access_for(
+        &self,
+        tool: &str,
+        domain: &str,
+        allow_domains: &[String],
+    ) -> PolicyDecision {
         let domain = normalize_domain(domain);
+        if let Some(decision) = self.rule_decision(tool, &domain) {
+            return decision;
+        }
         let allowed = allow_domains.iter().any(|entry| {
             let entry = normalize_domain(entry).trim_start_matches("*.").to_owned();
             domain == entry || domain.ends_with(&format!(".{entry}"))
@@ -981,5 +993,34 @@ allow shell: git push *
             engine.check_command("git push origin main"),
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn web_access_rules_are_evaluated_before_allow_domains() {
+        let (_dir, root, _outside) = workspace();
+        let config = PolicyConfig {
+            rules: vec![
+                "allow web_fetch: wttr.in".into(),
+                "deny web_fetch: ads.example.com".into(),
+            ],
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert_eq!(
+            engine.check_web_access_for("web_fetch", "wttr.in", &[]),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.check_web_access_for("web_fetch", "ads.example.com", &[]),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            engine.check_web_access_for("web_fetch", "other.example.com", &[]),
+            PolicyDecision::Ask(ApprovalCategory::WebAccess, _)
+        ));
+        assert!(matches!(
+            engine.check_web_access_for("web_search", "wttr.in", &[]),
+            PolicyDecision::Ask(ApprovalCategory::WebAccess, _)
+        ));
     }
 }

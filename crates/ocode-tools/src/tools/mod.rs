@@ -144,7 +144,7 @@ pub(crate) async fn authorize_command(
     }
 }
 
-fn approval_outcome(
+pub(crate) fn approval_outcome(
     ctx: &ToolContext,
     call: &ToolCall,
     decision: ApprovalDecision,

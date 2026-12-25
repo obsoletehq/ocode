@@ -9,7 +9,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use crate::tools::{approval_failure, arg_str, error_result, opt_u64};
+use crate::tools::{approval_outcome, arg_str, error_result, opt_u64};
 use crate::{ApprovalRequest, Tool, ToolContext, ToolRegistry};
 
 const MAX_REDIRECTS: usize = 5;
@@ -275,6 +275,13 @@ impl WebClient {
         let response = self
             .http()?
             .get(parsed)
+            .header(
+                "accept",
+                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            )
+            .header("accept-encoding", "identity")
+            .header("accept-language", "en-US,en;q=0.9")
+            .header("user-agent", BROWSER_USER_AGENT)
             .send()
             .await
             .map_err(|error| OcodeError::Tool(format!("request to {url} failed: {error}")))?;
@@ -282,6 +289,17 @@ impl WebClient {
         if !status.is_success() {
             return Err(OcodeError::Tool(format!(
                 "request to {url} returned status {status}"
+            )));
+        }
+        if let Some(encoding) = response
+            .headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty() && value != "identity")
+        {
+            return Err(OcodeError::Tool(format!(
+                "request to {url} returned {encoding}-encoded content that cannot be read"
             )));
         }
         let final_url = response.url().to_string();
@@ -834,7 +852,41 @@ fn strip_script_and_style(html: &str) -> String {
 }
 
 fn sanitize_markdown(markdown: &str) -> String {
-    strip_script_and_style(markdown)
+    strip_script_and_style(&strip_ansi(markdown))
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            result.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                let mut escaped = false;
+                for next in chars.by_ref() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if escaped && next == '\\' {
+                        break;
+                    }
+                    escaped = next == '\u{1b}';
+                }
+            }
+            _ => {}
+        }
+    }
+    result
 }
 
 fn extract_markdown(
@@ -1013,7 +1065,7 @@ impl Tool for WebFetchTool {
 async fn authorize_domain(ctx: &ToolContext, call: &ToolCall, domain: &str) -> Option<ToolResult> {
     match ctx
         .policy
-        .check_web_access(domain, &ctx.config.web.allow_domains)
+        .check_web_access_for(&call.name, domain, &ctx.config.web.allow_domains)
     {
         ocode_policy::PolicyDecision::Allow => None,
         ocode_policy::PolicyDecision::Deny(reason) => {
@@ -1030,7 +1082,7 @@ async fn authorize_domain(ctx: &ToolContext, call: &ToolCall, domain: &str) -> O
                     subject: domain.to_owned(),
                 })
                 .await;
-            approval_failure(call, decision, &reason)
+            approval_outcome(ctx, call, decision, &reason, Some(domain))
         }
     }
 }
@@ -1561,5 +1613,100 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].category, ApprovalCategory::WebAccess);
         assert!(requests[0].description.contains("api.search.brave.com"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_uses_a_saved_allow_rule_without_asking() {
+        let html = "<html><head><title>Weather</title></head><body><article><p>Sunny 20C</p></article></body></html>";
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+        std::fs::write(
+            dir.path().join(".ocode/permissions"),
+            "allow web_fetch: 127.0.0.1\n",
+        )
+        .unwrap();
+        let mut config = local_config(&base);
+        config.web.allow_domains = Vec::new();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+        let ctx = context(dir.path(), config, approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let result = registry
+            .execute(
+                &call("web_fetch", json!({"url": format!("{base}/page")})),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(approval.requests().is_empty());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_fetch_approve_always_saves_the_domain_rule_once() {
+        let html = "<html><head><title>Weather</title></head><body><article><p>Sunny 20C</p></article></body></html>";
+        let (base, server) = spawn_http_server(vec![
+            (200, "text/html".into(), html.into()),
+            (200, "text/html".into(), html.into()),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = local_config(&base);
+        config.web.allow_domains = Vec::new();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::ApproveAlways));
+        let ctx = context(dir.path(), config, approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        for _ in 0..2 {
+            let result = registry
+                .execute(
+                    &call("web_fetch", json!({"url": format!("{base}/page")})),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+        }
+        assert_eq!(approval.requests().len(), 1);
+        assert_eq!(server.await.unwrap(), 2);
+        let saved = std::fs::read_to_string(dir.path().join(".ocode/permissions")).unwrap();
+        assert_eq!(saved.trim(), "allow web_fetch: 127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn fetch_reports_compressed_content_instead_of_garbled_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = stream.read(&mut buffer).await;
+            let body: [u8; 5] = [0x1f, 0x8b, 0x08, 0x00, 0x00];
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = stream.write_all(&body).await;
+            let _ = stream.shutdown().await;
+        });
+        let base = format!("http://127.0.0.1:{}", address.port());
+        let client = WebClient::new(local_config(&base).web);
+        let error = client
+            .fetch(&format!("{base}/page"), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("gzip-encoded"), "{error}");
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn sanitize_markdown_strips_ansi_escape_sequences() {
+        assert_eq!(
+            sanitize_markdown("\u{1b}[1;32mSunny\u{1b}[0m 20C"),
+            "Sunny 20C"
+        );
     }
 }
