@@ -1216,30 +1216,42 @@ impl Tool for WebFetchTool {
             Some(host) => host.to_owned(),
             None => return Ok(error_result(call, "URL has no host")),
         };
-        if let Some(mut page) = self.cache.get(&url) {
-            if let Some(limit) = max_bytes {
-                let (markdown, truncated) = cap_text(&page.markdown, limit);
-                page.markdown = markdown;
-                page.truncated |= truncated;
-            }
+        if let Some(page) = self.cache.get(&url) {
             return Ok(ToolResult::ok(
                 call.id.clone(),
-                wrap_untrusted(&page.markdown),
+                render_page(page, max_bytes),
             ));
         }
         if let Some(denied) = authorize_domain(ctx, call, &host).await {
             return Ok(denied);
         }
         let client = WebClient::new(ctx.config.web.clone());
-        match client.fetch(&url, max_bytes).await {
+        match client.fetch(&url, None).await {
             Ok(page) => {
-                let content = wrap_untrusted(&page.markdown);
+                let content = render_page(page.clone(), max_bytes);
                 self.cache.insert(url, page);
                 Ok(ToolResult::ok(call.id.clone(), content))
             }
             Err(error) => Ok(error_result(call, error.to_string())),
         }
     }
+}
+
+fn render_page(page: FetchedPage, max_bytes: Option<usize>) -> String {
+    let mut markdown = page.markdown;
+    let mut truncated = page.truncated;
+    if let Some(limit) = max_bytes {
+        let (capped, cut) = cap_text(&markdown, limit);
+        markdown = capped;
+        truncated |= cut;
+    }
+    if truncated {
+        markdown.push_str(&format!(
+            "\n\n[truncated at {} bytes; call web_fetch with a larger max_bytes to read more]",
+            markdown.len()
+        ));
+    }
+    wrap_untrusted(&markdown)
 }
 
 async fn authorize_domain(ctx: &ToolContext, call: &ToolCall, domain: &str) -> Option<ToolResult> {
@@ -2033,6 +2045,39 @@ mod tests {
         assert!(page.markdown.contains("Sunny 20C"), "{}", page.markdown);
         assert!(!page.markdown.contains("background"), "{}", page.markdown);
         assert!(page.markdown.len() <= 120, "{}", page.markdown.len());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+    #[tokio::test]
+    async fn a_cached_page_is_capped_per_request_not_at_storage() {
+        let html = "<html><head><title>Long</title></head><body><article><p>First sentence here. Second sentence with more words. Third sentence finishes the paragraph.</p></article></body></html>";
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(
+            dir.path(),
+            local_config(&base),
+            Arc::new(FakeApproval::new(ApprovalDecision::Approve)),
+        );
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let small = registry
+            .execute(
+                &call(
+                    "web_fetch",
+                    json!({"url": format!("{base}/page"), "max_bytes": 40}),
+                ),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(small.content.contains("truncated at"), "{}", small.content);
+        let full = registry
+            .execute(
+                &call("web_fetch", json!({"url": format!("{base}/page")})),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(full.content.contains("Third sentence"), "{}", full.content);
         assert_eq!(server.await.unwrap(), 1);
     }
 }
