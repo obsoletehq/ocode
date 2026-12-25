@@ -28,7 +28,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
 async-trait = "0.1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "charset", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "charset", "http2", "gzip", "brotli", "deflate"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 blake3 = "1"
 uuid = { version = "1", features = ["v7"] }

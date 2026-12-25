@@ -275,11 +275,7 @@ impl WebClient {
         let response = self
             .http()?
             .get(parsed)
-            .header(
-                "accept",
-                "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
-            )
-            .header("accept-encoding", "identity")
+            .header("accept", "*/*")
             .header("accept-language", "en-US,en;q=0.9")
             .header("user-agent", BROWSER_USER_AGENT)
             .send()
@@ -291,30 +287,28 @@ impl WebClient {
                 "request to {url} returned status {status}"
             )));
         }
-        if let Some(encoding) = response
+        let content_type = response
             .headers()
-            .get(reqwest::header::CONTENT_ENCODING)
+            .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty() && value != "identity")
-        {
-            return Err(OcodeError::Tool(format!(
-                "request to {url} returned {encoding}-encoded content that cannot be read"
-            )));
-        }
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default();
         let final_url = response.url().to_string();
         let limit = max_bytes
             .unwrap_or(self.config.fetch_max_bytes)
             .min(self.config.fetch_max_bytes);
         let (body, truncated) = read_body_capped(response, limit).await?;
-        let html = String::from_utf8_lossy(&body);
-        let cleaned = strip_script_and_style(&html);
-        let (title, markdown) =
-            extract_markdown(&cleaned, &final_url, self.config.fetch_extractor)?;
+        let text = String::from_utf8_lossy(&body);
+        let (title, markdown) = extract_page(
+            &text,
+            &content_type,
+            &final_url,
+            self.config.fetch_extractor,
+        )?;
         Ok(FetchedPage {
             url: final_url,
             title,
-            markdown: sanitize_markdown(&markdown),
+            markdown,
             truncated,
         })
     }
@@ -851,6 +845,55 @@ fn strip_script_and_style(html: &str) -> String {
     current
 }
 
+fn extract_page(
+    text: &str,
+    content_type: &str,
+    url: &str,
+    extractor: FetchExtractor,
+) -> Result<(Option<String>, String)> {
+    if is_html_content(content_type, text) {
+        let cleaned = strip_script_and_style(text);
+        let (title, markdown) = extract_markdown(&cleaned, url, extractor)?;
+        return Ok((title, sanitize_markdown(&markdown)));
+    }
+    if is_text_content(content_type) {
+        return Ok((None, strip_ansi(text).trim().to_owned()));
+    }
+    Err(OcodeError::Tool(format!(
+        "unsupported content type {}; web_fetch reads HTML, text, and JSON responses",
+        if content_type.is_empty() {
+            "unknown"
+        } else {
+            content_type
+        }
+    )))
+}
+
+fn is_html_content(content_type: &str, text: &str) -> bool {
+    if content_type.contains("html") {
+        return true;
+    }
+    if !content_type.is_empty() && !is_text_content(content_type) {
+        return false;
+    }
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(1024)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<!doctype html") || head.starts_with("<html") || head.contains("<html")
+}
+
+fn is_text_content(content_type: &str) -> bool {
+    content_type.is_empty()
+        || content_type.starts_with("text/")
+        || content_type.contains("json")
+        || content_type.contains("xml")
+        || content_type.contains("javascript")
+        || content_type.contains("x-www-form-urlencoded")
+}
+
 fn sanitize_markdown(markdown: &str) -> String {
     strip_script_and_style(&strip_ansi(markdown))
 }
@@ -1014,7 +1057,7 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_fetch".into(),
-            description: "Fetch a web page and return its readable content as untrusted Markdown."
+            description: "Fetch a URL and return its readable content as untrusted text: HTML is extracted to Markdown, JSON, plain text, and XML are returned as-is, and compressed responses are decoded."
                 .into(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -1675,38 +1718,80 @@ mod tests {
         assert_eq!(saved.trim(), "allow web_fetch: 127.0.0.1");
     }
 
-    #[tokio::test]
-    async fn fetch_reports_compressed_content_instead_of_garbled_text() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 8192];
-            let _ = stream.read(&mut buffer).await;
-            let body: [u8; 5] = [0x1f, 0x8b, 0x08, 0x00, 0x00];
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(headers.as_bytes()).await;
-            let _ = stream.write_all(&body).await;
-            let _ = stream.shutdown().await;
-        });
-        let base = format!("http://127.0.0.1:{}", address.port());
-        let client = WebClient::new(local_config(&base).web);
-        let error = client
-            .fetch(&format!("{base}/page"), None)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("gzip-encoded"), "{error}");
-        handle.await.unwrap();
-    }
-
     #[test]
     fn sanitize_markdown_strips_ansi_escape_sequences() {
         assert_eq!(
             sanitize_markdown("\u{1b}[1;32mSunny\u{1b}[0m 20C"),
             "Sunny 20C"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_decodes_gzip_responses() {
+        let gzip_body: [u8; 101] = [
+            31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 61, 141, 209, 9, 192, 32, 12, 68, 87, 113, 131, 44,
+            16, 242, 219, 174, 97, 53, 160, 16, 73, 208, 64, 105, 167, 175, 173, 208, 207, 187,
+            123, 143, 195, 226, 77, 8, 11, 199, 76, 232, 213, 133, 105, 187, 171, 25, 103, 132, 21,
+            17, 214, 120, 104, 190, 8, 99, 247, 154, 222, 214, 104, 103, 17, 13, 73, 155, 117, 30,
+            131, 115, 56, 181, 203, 212, 108, 42, 63, 6, 75, 131, 239, 230, 1, 63, 182, 222, 230,
+            109, 0, 0, 0,
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 8192];
+            let _ = stream.read(&mut buffer).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gzip_body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let _ = stream.write_all(&gzip_body).await;
+            let _ = stream.shutdown().await;
+        });
+        let base = format!("http://127.0.0.1:{}", address.port());
+        let client = WebClient::new(local_config(&base).web);
+        let page = client.fetch(&format!("{base}/page"), None).await.unwrap();
+        assert!(page.title.as_deref() == Some("Gzipped"), "{:?}", page.title);
+        assert!(
+            page.markdown.contains("Hello compressed world"),
+            "{}",
+            page.markdown
+        );
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_returns_plain_text_and_json_without_html_processing() {
+        let (base, server) = spawn_http_server(vec![
+            (
+                200,
+                "text/plain; charset=utf-8".into(),
+                "Chernivtsi: +3C, light rain".into(),
+            ),
+            (200, "application/json".into(), "{\"temp\":3}".into()),
+        ])
+        .await;
+        let client = WebClient::new(local_config(&base).web);
+        let text = client.fetch(&format!("{base}/text"), None).await.unwrap();
+        assert_eq!(text.markdown, "Chernivtsi: +3C, light rain");
+        assert!(text.title.is_none());
+        let json = client.fetch(&format!("{base}/json"), None).await.unwrap();
+        assert_eq!(json.markdown, "{\"temp\":3}");
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_binary_content_types_with_a_clear_error() {
+        let (base, server) =
+            spawn_http_server(vec![(200, "image/png".into(), "not an image".into())]).await;
+        let client = WebClient::new(local_config(&base).web);
+        let error = client
+            .fetch(&format!("{base}/pic.png"), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("image/png"), "{error}");
+        assert_eq!(server.await.unwrap(), 1);
     }
 }
