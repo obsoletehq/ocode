@@ -119,7 +119,7 @@ impl<'de> Deserialize<'de> for MaxParallel {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub workflow: WorkflowConfig,
@@ -136,27 +136,6 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     pub web: WebConfig,
     pub computer_use: ComputerUseConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            workflow: WorkflowConfig::default(),
-            runtime: RuntimeConfig::default(),
-            budgets: BudgetsConfig::default(),
-            subagents: SubagentsConfig::default(),
-            policy: PolicyConfig::default(),
-            optimization: OptimizationConfig::default(),
-            taste: TasteConfig::default(),
-            prompts: PromptsConfig::default(),
-            tools: ToolsConfig::default(),
-            github: GithubConfig::default(),
-            providers: BTreeMap::new(),
-            roles: BTreeMap::new(),
-            web: WebConfig::default(),
-            computer_use: ComputerUseConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

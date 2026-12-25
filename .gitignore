@@ -1,6 +1,23 @@
+# Rust build artifacts
 /target
+**/*.rs.bk
+
+# Local tool state (never committed; the taste graph source of truth is
+# .ocode/taste.graph.jsonl, which is committed and merged by hand)
 .ocode/local.db
 .ocode/local.db-*
 .ocode/worktrees/
 .ocode/sessions/
+.ocode/journal/
+
+# Secrets — API keys live in env vars, never in the repo
+.env
+.env.*
+!.env.example
+
+# OS noise
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

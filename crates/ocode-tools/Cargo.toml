@@ -8,6 +8,25 @@ rust-version.workspace = true
 [dependencies]
 ocode-core.workspace = true
 ocode-config.workspace = true
+ocode-policy.workspace = true
+ocode-exec.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+async-trait.workspace = true
+regex.workspace = true
+ignore.workspace = true
 sysinfo.workspace = true
+toml.workspace = true
+reqwest.workspace = true
+url.workspace = true
+legible.workspace = true
+dom_smoothie.workspace = true
+html-to-markdown-rs.workspace = true
+
+[features]
+default = []
+computer-use = []
+
+[dev-dependencies]
+tempfile.workspace = true

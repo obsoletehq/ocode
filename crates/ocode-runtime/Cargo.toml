@@ -8,5 +8,22 @@ rust-version.workspace = true
 [dependencies]
 ocode-core.workspace = true
 ocode-config.workspace = true
+ocode-llm.workspace = true
+ocode-protocol.workspace = true
+ocode-tools.workspace = true
+ocode-policy.workspace = true
+ocode-exec.workspace = true
+ocode-taste.workspace = true
+ocode-git.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true
+async-trait.workspace = true
+sysinfo.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

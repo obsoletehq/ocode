@@ -1,0 +1,1352 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use ocode_config::{FetchExtractor, SearchProvider as ConfiguredSearchProvider, WebConfig};
+use ocode_core::{OcodeError, Result, ToolCall, ToolResult, ToolSpec};
+use serde::{Deserialize, Serialize};
+use url::{Host, Url};
+
+use crate::tools::{approval_failure, arg_str, error_result, opt_u64};
+use crate::{ApprovalRequest, Tool, ToolContext, ToolRegistry};
+
+const MAX_REDIRECTS: usize = 5;
+const DEFAULT_MAX_RESULTS: usize = 5;
+const MAX_PARSE_ELEMENTS: usize = 50_000;
+const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
+const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
+const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
+pub const UNTRUSTED_START: &str = "<<<UNTRUSTED WEB DATA>>>";
+pub const UNTRUSTED_END: &str = "<<<END UNTRUSTED WEB DATA>>>";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedPage {
+    pub url: String,
+    pub title: Option<String>,
+    pub markdown: String,
+    pub truncated: bool,
+}
+
+#[async_trait]
+pub trait SearchProvider: Send + Sync {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>>;
+}
+
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_v4(mapped);
+            }
+            is_blocked_v6(v6)
+        }
+    }
+}
+
+fn is_blocked_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local() || cgnat
+}
+
+fn is_blocked_v6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    let link_local = (segments[0] & 0xffc0) == 0xfe80;
+    let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+    ip.is_loopback() || ip.is_unspecified() || link_local || unique_local
+}
+
+pub fn validate_url(raw: &str, block_private: bool) -> Result<Url> {
+    let url = Url::parse(raw)
+        .map_err(|error| OcodeError::Invalid(format!("invalid URL {raw:?}: {error}")))?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(OcodeError::Invalid(format!(
+            "URL scheme {:?} is not allowed, use http or https",
+            url.scheme()
+        )));
+    }
+    let Some(host) = url.host() else {
+        return Err(OcodeError::Invalid(format!("URL {raw:?} has no host")));
+    };
+    if block_private && host_is_blocked(&host) {
+        return Err(OcodeError::Invalid(format!(
+            "URL host {} is blocked by the private address policy",
+            host_label(&host)
+        )));
+    }
+    Ok(url)
+}
+
+fn host_is_blocked(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(ip) => is_blocked_ip(IpAddr::V4(*ip)),
+        Host::Ipv6(ip) => is_blocked_ip(IpAddr::V6(*ip)),
+        Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+    }
+}
+
+fn host_label(host: &Host<&str>) -> String {
+    match host {
+        Host::Ipv4(ip) => ip.to_string(),
+        Host::Ipv6(ip) => ip.to_string(),
+        Host::Domain(domain) => (*domain).to_owned(),
+    }
+}
+
+fn redirect_policy(block_private: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        match check_redirect_target(attempt.url(), block_private) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn check_redirect_target(target: &Url, block_private: bool) -> std::result::Result<(), String> {
+    if target.scheme() != "http" && target.scheme() != "https" {
+        return Err(format!("redirect to unsupported scheme {:?}", target.scheme()));
+    }
+    if block_private {
+        if let Some(host) = target.host() {
+            if host_is_blocked(&host) {
+                return Err(format!("redirect to blocked host {}", host_label(&host)));
+            }
+        } else {
+            return Err("redirect target has no host".to_owned());
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebEndpoints {
+    pub brave: String,
+    pub tavily: String,
+    pub exa: String,
+}
+
+impl Default for WebEndpoints {
+    fn default() -> Self {
+        Self {
+            brave: BRAVE_ENDPOINT.to_owned(),
+            tavily: TAVILY_ENDPOINT.to_owned(),
+            exa: EXA_ENDPOINT.to_owned(),
+        }
+    }
+}
+
+pub struct WebClient {
+    config: WebConfig,
+    endpoints: WebEndpoints,
+    client: OnceLock<std::result::Result<reqwest::Client, String>>,
+}
+
+impl WebClient {
+    pub fn new(config: WebConfig) -> Self {
+        Self::with_endpoints(config, WebEndpoints::default())
+    }
+
+    pub fn with_endpoints(config: WebConfig, endpoints: WebEndpoints) -> Self {
+        Self {
+            config,
+            endpoints,
+            client: OnceLock::new(),
+        }
+    }
+
+    pub fn config(&self) -> &WebConfig {
+        &self.config
+    }
+
+    pub fn cloud_endpoint(&self) -> Result<Option<Url>> {
+        let raw = match self.config.search_provider {
+            ConfiguredSearchProvider::Searxng => return Ok(None),
+            ConfiguredSearchProvider::Brave => &self.endpoints.brave,
+            ConfiguredSearchProvider::Tavily => &self.endpoints.tavily,
+            ConfiguredSearchProvider::Exa => &self.endpoints.exa,
+        };
+        let url = Url::parse(raw).map_err(|error| {
+            OcodeError::Config(format!("invalid search endpoint {raw:?}: {error}"))
+        })?;
+        if url.host_str().is_none() {
+            return Err(OcodeError::Config(format!(
+                "search endpoint {raw:?} has no host"
+            )));
+        }
+        Ok(Some(url))
+    }
+
+    fn http(&self) -> Result<&reqwest::Client> {
+        let entry = self.client.get_or_init(|| {
+            build_http_client(&self.config).map_err(|error| error.to_string())
+        });
+        match entry {
+            Ok(client) => Ok(client),
+            Err(message) => Err(OcodeError::Tool(message.clone())),
+        }
+    }
+
+    pub async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+        let client = self.http()?.clone();
+        let provider: Box<dyn SearchProvider> = match self.config.search_provider {
+            ConfiguredSearchProvider::Searxng => Box::new(SearxngProvider {
+                client,
+                base_url: self.config.searxng_url.clone(),
+            }),
+            ConfiguredSearchProvider::Brave => Box::new(BraveProvider {
+                client,
+                endpoint: self.endpoints.brave.clone(),
+                api_key: read_api_key(&self.config)?,
+            }),
+            ConfiguredSearchProvider::Tavily => Box::new(TavilyProvider {
+                client,
+                endpoint: self.endpoints.tavily.clone(),
+                api_key: read_api_key(&self.config)?,
+            }),
+            ConfiguredSearchProvider::Exa => Box::new(ExaProvider {
+                client,
+                endpoint: self.endpoints.exa.clone(),
+                api_key: read_api_key(&self.config)?,
+            }),
+        };
+        provider.search(query, max_results).await
+    }
+
+    pub async fn fetch(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
+        let parsed = validate_url(url, self.config.block_private_ips)?;
+        let response = self
+            .http()?
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|error| OcodeError::Tool(format!("request to {url} failed: {error}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(OcodeError::Tool(format!(
+                "request to {url} returned status {status}"
+            )));
+        }
+        let final_url = response.url().to_string();
+        let limit = max_bytes
+            .unwrap_or(self.config.fetch_max_bytes)
+            .min(self.config.fetch_max_bytes);
+        let (body, truncated) = read_body_capped(response, limit).await?;
+        let html = String::from_utf8_lossy(&body);
+        let cleaned = strip_script_and_style(&html);
+        let (title, markdown) =
+            extract_markdown(&cleaned, &final_url, self.config.fetch_extractor)?;
+        Ok(FetchedPage {
+            url: final_url,
+            title,
+            markdown: sanitize_markdown(&markdown),
+            truncated,
+        })
+    }
+}
+
+fn build_http_client(config: &WebConfig) -> Result<reqwest::Client> {
+    let timeout_ms = config.fetch_timeout_ms.max(1);
+    reqwest::Client::builder()
+        .timeout(Duration::from_millis(timeout_ms))
+        .redirect(redirect_policy(config.block_private_ips))
+        .build()
+        .map_err(|error| OcodeError::Tool(format!("failed to build HTTP client: {error}")))
+}
+
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<(Vec<u8>, bool)> {
+    let mut body = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| OcodeError::Tool(format!("failed to read response body: {error}")))?
+    {
+        if chunk.is_empty() {
+            continue;
+        }
+        if body.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let remaining = limit - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, truncated))
+}
+
+pub fn wrap_untrusted(markdown: &str) -> String {
+    format!("{UNTRUSTED_START}\n{markdown}\n{UNTRUSTED_END}")
+}
+
+fn read_api_key(config: &WebConfig) -> Result<String> {
+    let name = config
+        .api_key_env
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| OcodeError::Config("web.api_key_env is not configured".into()))?;
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        Ok(_) => Err(OcodeError::Config(format!(
+            "environment variable {name} is empty"
+        ))),
+        Err(_) => Err(OcodeError::Config(format!(
+            "environment variable {name} is not set"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlannedRequest {
+    method: reqwest::Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<String>,
+}
+
+fn build_get(
+    base: &str,
+    mut query: Vec<(&str, String)>,
+    headers: Vec<(&str, &str)>,
+) -> Result<PlannedRequest> {
+    let base_url = Url::parse(base)
+        .map_err(|error| OcodeError::Invalid(format!("invalid request URL {base:?}: {error}")))?;
+    let mut url = base_url;
+    {
+        let mut pairs = url.query_pairs_mut();
+        for (key, value) in query.drain(..) {
+            pairs.append_pair(key, &value);
+        }
+    }
+    Ok(PlannedRequest {
+        method: reqwest::Method::GET,
+        url: url.to_string(),
+        headers: headers
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect(),
+        body: None,
+    })
+}
+
+fn build_post(
+    url: &str,
+    key_header: Option<(&str, &str)>,
+    body: serde_json::Value,
+) -> Result<PlannedRequest> {
+    let parsed = Url::parse(url)
+        .map_err(|error| OcodeError::Invalid(format!("invalid request URL {url:?}: {error}")))?;
+    let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+    if let Some((name, value)) = key_header {
+        headers.push((name.to_owned(), value.to_owned()));
+    }
+    Ok(PlannedRequest {
+        method: reqwest::Method::POST,
+        url: parsed.to_string(),
+        headers,
+        body: Some(body.to_string()),
+    })
+}
+
+fn searxng_request(base_url: &str, query: &str) -> Result<PlannedRequest> {
+    let endpoint = format!("{}/search", base_url.trim_end_matches('/'));
+    build_get(
+        &endpoint,
+        vec![("q", query.to_owned()), ("format", "json".to_owned())],
+        vec![("accept", "application/json")],
+    )
+}
+
+fn parse_searxng(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        results: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+    }
+    let parsed: Response = serde_json::from_str(body)
+        .map_err(|error| OcodeError::Tool(format!("invalid searxng response: {error}")))?;
+    let hits = parsed
+        .results
+        .into_iter()
+        .filter_map(|item| {
+            let url = item.url.unwrap_or_default();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                title: item.title.unwrap_or_default(),
+                url,
+                snippet: item.content.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(truncate_hits(hits, max_results))
+}
+
+fn brave_request(
+    endpoint: &str,
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+) -> Result<PlannedRequest> {
+    build_get(
+        endpoint,
+        vec![
+            ("q", query.to_owned()),
+            ("count", max_results.to_string()),
+        ],
+        vec![
+            ("accept", "application/json"),
+            ("x-subscription-token", api_key),
+        ],
+    )
+}
+
+fn parse_brave(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        web: Option<Web>,
+    }
+    #[derive(Deserialize)]
+    struct Web {
+        #[serde(default)]
+        results: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    }
+    let parsed: Response = serde_json::from_str(body)
+        .map_err(|error| OcodeError::Tool(format!("invalid brave response: {error}")))?;
+    let hits = parsed
+        .web
+        .map(|web| web.results)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let url = item.url.unwrap_or_default();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                title: item.title.unwrap_or_default(),
+                url,
+                snippet: item.description.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(truncate_hits(hits, max_results))
+}
+
+fn tavily_request(
+    endpoint: &str,
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+) -> Result<PlannedRequest> {
+    let body = serde_json::json!({
+        "api_key": api_key,
+        "query": query,
+        "max_results": max_results,
+    });
+    build_post(endpoint, None, body)
+}
+
+fn parse_tavily(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        results: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+    }
+    let parsed: Response = serde_json::from_str(body)
+        .map_err(|error| OcodeError::Tool(format!("invalid tavily response: {error}")))?;
+    let hits = parsed
+        .results
+        .into_iter()
+        .filter_map(|item| {
+            let url = item.url.unwrap_or_default();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                title: item.title.unwrap_or_default(),
+                url,
+                snippet: item.content.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(truncate_hits(hits, max_results))
+}
+
+fn exa_request(
+    endpoint: &str,
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+) -> Result<PlannedRequest> {
+    let body = serde_json::json!({
+        "query": query,
+        "numResults": max_results,
+    });
+    build_post(endpoint, Some(("x-api-key", api_key)), body)
+}
+
+fn parse_exa(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    #[derive(Deserialize)]
+    struct Response {
+        #[serde(default)]
+        results: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+    }
+    let parsed: Response = serde_json::from_str(body)
+        .map_err(|error| OcodeError::Tool(format!("invalid exa response: {error}")))?;
+    let hits = parsed
+        .results
+        .into_iter()
+        .filter_map(|item| {
+            let url = item.url.unwrap_or_default();
+            if url.is_empty() {
+                return None;
+            }
+            Some(SearchHit {
+                title: item.title.unwrap_or_default(),
+                url,
+                snippet: item.text.unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(truncate_hits(hits, max_results))
+}
+
+fn truncate_hits(mut hits: Vec<SearchHit>, max_results: usize) -> Vec<SearchHit> {
+    hits.truncate(max_results);
+    hits
+}
+
+async fn send_planned(client: &reqwest::Client, request: &PlannedRequest) -> Result<String> {
+    let mut builder = client.request(request.method.clone(), &request.url);
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if let Some(body) = &request.body {
+        builder = builder.body(body.clone());
+    }
+    let response = builder
+        .send()
+        .await
+        .map_err(|error| OcodeError::Tool(format!("request to {} failed: {error}", request.url)))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(OcodeError::Tool(format!(
+            "request to {} returned status {status}",
+            request.url
+        )));
+    }
+    response
+        .text()
+        .await
+        .map_err(|error| OcodeError::Tool(format!("failed to read response body: {error}")))
+}
+
+struct SearxngProvider {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+#[async_trait]
+impl SearchProvider for SearxngProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+        let request = searxng_request(&self.base_url, query)?;
+        let body = send_planned(&self.client, &request).await?;
+        parse_searxng(&body, max_results)
+    }
+}
+
+struct BraveProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: String,
+}
+
+#[async_trait]
+impl SearchProvider for BraveProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+        let request = brave_request(&self.endpoint, query, max_results, &self.api_key)?;
+        let body = send_planned(&self.client, &request).await?;
+        parse_brave(&body, max_results)
+    }
+}
+
+struct TavilyProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: String,
+}
+
+#[async_trait]
+impl SearchProvider for TavilyProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+        let request = tavily_request(&self.endpoint, query, max_results, &self.api_key)?;
+        let body = send_planned(&self.client, &request).await?;
+        parse_tavily(&body, max_results)
+    }
+}
+
+struct ExaProvider {
+    client: reqwest::Client,
+    endpoint: String,
+    api_key: String,
+}
+
+#[async_trait]
+impl SearchProvider for ExaProvider {
+    async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+        let request = exa_request(&self.endpoint, query, max_results, &self.api_key)?;
+        let body = send_planned(&self.client, &request).await?;
+        parse_exa(&body, max_results)
+    }
+}
+
+fn strip_script_and_style(html: &str) -> String {
+    let mut current = html.to_owned();
+    for pattern in [
+        r"(?is)<script\b[^>]*>.*?</script\s*>",
+        r"(?is)<style\b[^>]*>.*?</style\s*>",
+    ] {
+        if let Ok(regex) = regex::Regex::new(pattern) {
+            current = regex.replace_all(&current, " ").into_owned();
+        }
+    }
+    current
+}
+
+fn sanitize_markdown(markdown: &str) -> String {
+    strip_script_and_style(markdown)
+}
+
+fn extract_markdown(
+    html: &str,
+    url: &str,
+    extractor: FetchExtractor,
+) -> Result<(Option<String>, String)> {
+    let primary = match extractor {
+        FetchExtractor::Legible => extract_with_legible(html, url),
+        FetchExtractor::DomSmoothie => extract_with_dom_smoothie(html, url),
+    };
+    if let Some(found) = primary {
+        return Ok(found);
+    }
+    match extract_with_html_to_markdown(html) {
+        Some((_, markdown)) => Ok((None, markdown)),
+        None => Err(OcodeError::Tool(
+            "failed to extract readable content from the page".into(),
+        )),
+    }
+}
+
+fn extract_with_legible(html: &str, url: &str) -> Option<(Option<String>, String)> {
+    let options = legible::Options::new().max_elems_to_parse(MAX_PARSE_ELEMENTS);
+    let article = legible::parse(html, Some(url), Some(options)).ok()?;
+    let markdown = article.markdown_content.trim().to_owned();
+    if markdown.is_empty() {
+        return None;
+    }
+    let title = Some(article.title).filter(|title| !title.trim().is_empty());
+    Some((title, markdown))
+}
+
+fn extract_with_dom_smoothie(html: &str, url: &str) -> Option<(Option<String>, String)> {
+    let config = dom_smoothie::Config {
+        text_mode: dom_smoothie::TextMode::Markdown,
+        ..dom_smoothie::Config::default()
+    };
+    let mut readability = dom_smoothie::Readability::new(html, Some(url), Some(config)).ok()?;
+    let article = readability.parse().ok()?;
+    let markdown = article.text_content.trim().to_owned();
+    if markdown.is_empty() {
+        return None;
+    }
+    let title = Some(article.title).filter(|title| !title.trim().is_empty());
+    Some((title, markdown))
+}
+
+fn extract_with_html_to_markdown(html: &str) -> Option<(Option<String>, String)> {
+    let mut options = html_to_markdown_rs::ConversionOptions::default();
+    options.preprocessing.preset = html_to_markdown_rs::PreprocessingPreset::Aggressive;
+    let result = html_to_markdown_rs::convert(html, Some(options)).ok()?;
+    let markdown = result.content?.trim().to_owned();
+    if markdown.is_empty() {
+        return None;
+    }
+    Some((None, markdown))
+}
+
+pub fn register_web_tools(registry: &mut ToolRegistry) {
+    registry.register(Box::new(WebSearchTool));
+    registry.register(Box::new(WebFetchTool));
+}
+
+struct WebSearchTool;
+
+#[async_trait]
+impl Tool for WebSearchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_search".into(),
+            description: "Search the web through the configured search provider.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let query = match arg_str(call, "query") {
+            Ok(value) => value,
+            Err(error) => return Ok(error_result(call, error)),
+        };
+        let max_results = match opt_u64(call, "max_results") {
+            Ok(Some(value)) => usize::try_from(value).unwrap_or(usize::MAX),
+            Ok(None) => DEFAULT_MAX_RESULTS,
+            Err(error) => return Ok(error_result(call, error)),
+        };
+        if !ctx.config.web.enabled {
+            return Ok(error_result(call, "web tools are disabled in config"));
+        }
+        let client = WebClient::new(ctx.config.web.clone());
+        match client.cloud_endpoint() {
+            Ok(Some(endpoint)) => {
+                let host = endpoint.host_str().unwrap_or_default().to_owned();
+                if let Some(denied) = authorize_domain(ctx, call, &host).await {
+                    return Ok(denied);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Ok(error_result(call, error.to_string())),
+        }
+        match client.search(&query, max_results).await {
+            Ok(hits) => match serde_json::to_string(&hits) {
+                Ok(body) => Ok(ToolResult::ok(call.id.clone(), body)),
+                Err(error) => Ok(error_result(call, format!("failed to encode hits: {error}"))),
+            },
+            Err(error) => Ok(error_result(call, error.to_string())),
+        }
+    }
+}
+
+struct WebFetchTool;
+
+#[async_trait]
+impl Tool for WebFetchTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_fetch".into(),
+            description: "Fetch a web page and return its readable content as untrusted Markdown."
+                .into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "max_bytes": {"type": "integer", "minimum": 1}
+                },
+                "required": ["url"]
+            }),
+        }
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let url = match arg_str(call, "url") {
+            Ok(value) => value,
+            Err(error) => return Ok(error_result(call, error)),
+        };
+        let max_bytes = match opt_u64(call, "max_bytes") {
+            Ok(Some(value)) => Some(usize::try_from(value).unwrap_or(usize::MAX)),
+            Ok(None) => None,
+            Err(error) => return Ok(error_result(call, error)),
+        };
+        if !ctx.config.web.enabled {
+            return Ok(error_result(call, "web tools are disabled in config"));
+        }
+        let parsed = match validate_url(&url, ctx.config.web.block_private_ips) {
+            Ok(parsed) => parsed,
+            Err(error) => return Ok(error_result(call, error.to_string())),
+        };
+        let host = match parsed.host_str() {
+            Some(host) => host.to_owned(),
+            None => return Ok(error_result(call, "URL has no host")),
+        };
+        if let Some(denied) = authorize_domain(ctx, call, &host).await {
+            return Ok(denied);
+        }
+        let client = WebClient::new(ctx.config.web.clone());
+        match client.fetch(&url, max_bytes).await {
+            Ok(page) => Ok(ToolResult::ok(call.id.clone(), wrap_untrusted(&page.markdown))),
+            Err(error) => Ok(error_result(call, error.to_string())),
+        }
+    }
+}
+
+async fn authorize_domain(ctx: &ToolContext, call: &ToolCall, domain: &str) -> Option<ToolResult> {
+    match ctx
+        .policy
+        .check_web_access(domain, &ctx.config.web.allow_domains)
+    {
+        ocode_policy::PolicyDecision::Allow => None,
+        ocode_policy::PolicyDecision::Deny(reason) => {
+            Some(error_result(call, format!("policy denied: {reason}")))
+        }
+        ocode_policy::PolicyDecision::Ask(category, reason) => {
+            let decision = ctx
+                .approval
+                .request(ApprovalRequest {
+                    category,
+                    description: reason.clone(),
+                    command: None,
+                })
+                .await;
+            approval_failure(call, decision, &reason)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use ocode_config::Config;
+    use ocode_core::{ApprovalCategory, ApprovalDecision};
+    use ocode_exec::Executor;
+    use ocode_policy::PolicyEngine;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use crate::{ApprovalBroker, TodoStore};
+
+    struct FakeApproval {
+        decision: ApprovalDecision,
+        requests: Mutex<Vec<ApprovalRequest>>,
+    }
+
+    impl FakeApproval {
+        fn new(decision: ApprovalDecision) -> Self {
+            Self {
+                decision,
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<ApprovalRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ApprovalBroker for FakeApproval {
+        async fn request(&self, request: ApprovalRequest) -> ApprovalDecision {
+            self.requests.lock().unwrap().push(request);
+            self.decision
+        }
+    }
+
+    fn context(workspace: &Path, config: Config, approval: Arc<dyn ApprovalBroker>) -> ToolContext {
+        let policy = Arc::new(PolicyEngine::new(
+            config.policy.clone(),
+            workspace.to_path_buf(),
+            config.secret_env_keys(),
+        ));
+        let executor = Arc::new(Executor::new(
+            config.optimization.rtk_enabled,
+            config.optimization.rtk_bin.clone(),
+            config.optimization.rtk_skip_cmds.clone(),
+            config.secret_env_keys(),
+        ));
+        ToolContext {
+            workspace_root: workspace.to_path_buf(),
+            project_root: workspace.to_path_buf(),
+            config: Arc::new(config),
+            policy,
+            executor,
+            approval,
+            taste: None,
+            todos: Arc::new(TodoStore::new()),
+        }
+    }
+
+    fn call(name: &str, input: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: "call-web".into(),
+            name: name.into(),
+            input,
+        }
+    }
+
+    async fn spawn_http_server(
+        responses: Vec<(u16, String, String)>,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut count = 0;
+            for (status, content_type, body) in responses {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buffer = vec![0u8; 8192];
+                let _ = stream.read(&mut buffer).await;
+                count += 1;
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+            count
+        });
+        (format!("http://127.0.0.1:{}", address.port()), handle)
+    }
+
+    fn local_config(base_url: &str) -> Config {
+        let mut config = Config::default();
+        config.optimization.rtk_enabled = false;
+        config.web.enabled = true;
+        config.web.block_private_ips = false;
+        config.web.searxng_url = base_url.to_owned();
+        config.web.allow_domains = vec!["127.0.0.1".into()];
+        config
+    }
+
+    #[test]
+    fn blocked_ips_cover_loopback_private_link_local_and_cgnat() {
+        for raw in [
+            "127.0.0.1",
+            "127.255.0.5",
+            "0.0.0.0",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_ip(ip), "{raw} should be blocked");
+        }
+        for raw in [
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+            "::ffff:192.168.0.1",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_ip(ip), "{raw} should be blocked");
+        }
+    }
+
+    #[test]
+    fn public_ips_are_not_blocked() {
+        for raw in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "{raw} should not be blocked");
+        }
+    }
+
+    #[test]
+    fn validate_url_rejects_bad_schemes_hosts_and_private_targets() {
+        assert!(validate_url("https://example.com/page", true).is_ok());
+        assert!(validate_url("http://example.com", true).is_ok());
+        assert!(validate_url("ftp://example.com/file", true).is_err());
+        assert!(validate_url("file:///etc/passwd", true).is_err());
+        assert!(validate_url("http://", true).is_err());
+        assert!(validate_url("http://localhost:8080", true).is_err());
+        assert!(validate_url("http://api.localhost/", true).is_err());
+        assert!(validate_url("http://127.0.0.1/", true).is_err());
+        assert!(validate_url("http://[::1]/", true).is_err());
+        assert!(validate_url("http://169.254.169.254/latest", true).is_err());
+        assert!(validate_url("http://127.0.0.1/", false).is_ok());
+        assert!(validate_url("http://localhost/", false).is_ok());
+    }
+
+    #[test]
+    fn redirect_guard_caps_hops_and_blocks_private_targets() {
+        assert_eq!(MAX_REDIRECTS, 5);
+        let private = Url::parse("http://169.254.169.254/latest/meta-data").unwrap();
+        assert!(check_redirect_target(&private, true).is_err());
+        assert!(check_redirect_target(&private, false).is_ok());
+        let localhost = Url::parse("http://localhost/admin").unwrap();
+        assert!(check_redirect_target(&localhost, true).is_err());
+        let public = Url::parse("https://docs.rs/reqwest").unwrap();
+        assert!(check_redirect_target(&public, true).is_ok());
+        let file = Url::parse("file:///etc/passwd").unwrap();
+        assert!(check_redirect_target(&file, true).is_err());
+    }
+
+    #[test]
+    fn searxng_request_encodes_query_and_parser_maps_results() {
+        let request = searxng_request("http://search.test/", "rust web search").unwrap();
+        assert_eq!(request.method, reqwest::Method::GET);
+        assert!(request.url.starts_with("http://search.test/search?"));
+        assert!(request.url.contains("format=json"));
+        assert!(request.url.contains("q=rust+web+search"));
+        let fixture = r#"{"results":[
+            {"title":"Rust","url":"https://www.rust-lang.org","content":"Systems language"},
+            {"title":"Docs","url":"https://docs.rs","content":"API docs"},
+            {"title":"No URL","content":"skip me"}
+        ]}"#;
+        let hits = parse_searxng(fixture, 2).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "Rust");
+        assert_eq!(hits[0].snippet, "Systems language");
+        assert_eq!(hits[1].url, "https://docs.rs");
+        let single = parse_searxng(fixture, 1).unwrap();
+        assert_eq!(single.len(), 1);
+        assert!(parse_searxng("not json", 3).is_err());
+    }
+
+    #[test]
+    fn brave_request_sends_subscription_header_and_parser_maps_results() {
+        let request =
+            brave_request(BRAVE_ENDPOINT, "rust", 3, "brave-key").unwrap();
+        assert_eq!(request.method, reqwest::Method::GET);
+        assert!(request.url.starts_with(BRAVE_ENDPOINT));
+        assert!(request.url.contains("q=rust"));
+        assert!(request.url.contains("count=3"));
+        assert_eq!(
+            request.headers,
+            vec![
+                ("accept".to_owned(), "application/json".to_owned()),
+                ("x-subscription-token".to_owned(), "brave-key".to_owned()),
+            ]
+        );
+        let fixture = r#"{"web":{"results":[
+            {"title":"Rust","url":"https://www.rust-lang.org","description":"Intro"},
+            {"title":"Cargo","url":"https://doc.rust-lang.org/cargo","description":"Build tool"}
+        ]}}"#;
+        let hits = parse_brave(fixture, 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[1].title, "Cargo");
+        assert_eq!(hits[1].snippet, "Build tool");
+        assert!(parse_brave("{}", 5).unwrap().is_empty());
+        assert!(parse_brave("not json", 5).is_err());
+    }
+
+    #[test]
+    fn tavily_request_posts_json_with_api_key_and_parser_maps_results() {
+        let request = tavily_request(TAVILY_ENDPOINT, "rust", 4, "tavily-key").unwrap();
+        assert_eq!(request.method, reqwest::Method::POST);
+        assert_eq!(request.url, TAVILY_ENDPOINT);
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["query"], "rust");
+        assert_eq!(body["max_results"], 4);
+        assert_eq!(body["api_key"], "tavily-key");
+        let fixture = r#"{"results":[
+            {"title":"Rust","url":"https://www.rust-lang.org","content":"Intro"}
+        ]}"#;
+        let hits = parse_tavily(fixture, 3).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.rust-lang.org");
+        assert_eq!(hits[0].snippet, "Intro");
+        assert!(parse_tavily("{", 3).is_err());
+    }
+
+    #[test]
+    fn exa_request_posts_json_with_api_key_header_and_parser_maps_results() {
+        let request = exa_request(EXA_ENDPOINT, "rust", 2, "exa-key").unwrap();
+        assert_eq!(request.method, reqwest::Method::POST);
+        assert_eq!(request.url, EXA_ENDPOINT);
+        assert!(
+            request
+                .headers
+                .contains(&("x-api-key".to_owned(), "exa-key".to_owned()))
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["query"], "rust");
+        assert_eq!(body["numResults"], 2);
+        let fixture = r#"{"results":[
+            {"title":"Rust","url":"https://www.rust-lang.org","text":"Language"}
+        ]}"#;
+        let hits = parse_exa(fixture, 3).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, "Language");
+        assert!(parse_exa("null", 3).is_err());
+    }
+
+    #[test]
+    fn cloud_providers_require_configured_api_key_env() {
+        let mut config = WebConfig {
+            search_provider: ConfiguredSearchProvider::Brave,
+            ..WebConfig::default()
+        };
+        let error = read_api_key(&config).unwrap_err();
+        assert!(error.to_string().contains("api_key_env"));
+
+        config.api_key_env = Some("OCODE_TEST_MISSING_WEB_KEY_9F3A".into());
+        let error = read_api_key(&config).unwrap_err();
+        assert!(error.to_string().contains("OCODE_TEST_MISSING_WEB_KEY_9F3A"));
+    }
+
+    #[test]
+    fn extractors_return_clean_markdown_without_scripts_or_styles() {
+        let html = r#"<html><head><title>Test Page</title>
+            <style>.hidden { color: red; }</style></head>
+            <body><script>window.secret = "leak";</script>
+            <article><h1>Heading</h1><p>The article body talks about Rust and web pages.</p>
+            <p>Second paragraph with enough words to be readable content.</p></article>
+            </body></html>"#;
+        let cleaned = strip_script_and_style(html);
+        assert!(!cleaned.contains("window.secret"));
+        assert!(!cleaned.contains(".hidden"));
+        assert!(cleaned.contains("Heading"));
+
+        for extractor in [FetchExtractor::Legible, FetchExtractor::DomSmoothie] {
+            let (_, markdown) =
+                extract_markdown(&cleaned, "https://example.com/page", extractor).unwrap();
+            assert!(markdown.contains("Heading"), "extractor {extractor:?} lost content");
+            assert!(!markdown.contains("window.secret"));
+            assert!(!markdown.contains(".hidden"));
+            assert!(!markdown.contains("<script"));
+            assert!(!markdown.contains("<style"));
+        }
+        let leaked = "<p>Hello</p><script>bad()</script>";
+        assert!(!sanitize_markdown(leaked).contains("bad()"));
+    }
+
+    #[tokio::test]
+    async fn fetch_truncates_body_and_returns_final_url() {
+        let html = concat!(
+            "<html><head><title>Page</title></head><body>",
+            "<article><p>Hello world</p></article></body></html>"
+        );
+        let (base, server) =
+            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let mut config = local_config(&base);
+        config.web.fetch_max_bytes = 64;
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch(&format!("{base}/page"), None).await.unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.url, format!("{base}/page"));
+        assert!(server.await.unwrap() == 1);
+
+        let (base, server) =
+            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let mut config = local_config(&base);
+        config.web.fetch_max_bytes = 4096;
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch(&format!("{base}/page"), Some(4096)).await.unwrap();
+        assert!(!page.truncated);
+        assert!(page.markdown.contains("Hello world"));
+        assert_eq!(page.title.as_deref(), Some("Page"));
+        assert!(server.await.unwrap() == 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_private_target_before_any_request() {
+        let config = WebConfig {
+            block_private_ips: true,
+            ..WebConfig::default()
+        };
+        let client = WebClient::new(config);
+        let error = client.fetch("http://127.0.0.1:9/", None).await.unwrap_err();
+        assert!(error.to_string().contains("blocked"));
+    }
+
+    #[tokio::test]
+    async fn web_fetch_tool_wraps_untrusted_data() {
+        let html = concat!(
+            "<html><head><title>Page</title></head><body>",
+            "<article><h1>Title</h1><p>Body text</p></article></body></html>"
+        );
+        let (base, server) =
+            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+        let ctx = context(dir.path(), local_config(&base), approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let result = registry
+            .execute(&call("web_fetch", json!({"url": format!("{base}/doc")})), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.starts_with(UNTRUSTED_START));
+        assert!(result.content.ends_with(UNTRUSTED_END));
+        assert!(result.content.contains("Body text"));
+        assert!(!result.content.contains("<script"));
+        assert!(approval.requests().is_empty());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_tools_error_when_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = local_config("http://127.0.0.1:1");
+        config.web.enabled = false;
+        let ctx = context(
+            dir.path(),
+            config,
+            Arc::new(FakeApproval::new(ApprovalDecision::Approve)),
+        );
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        for (name, input) in [
+            ("web_search", json!({"query": "rust"})),
+            ("web_fetch", json!({"url": "https://example.com"})),
+        ] {
+            let result = registry.execute(&call(name, input), &ctx).await.unwrap();
+            assert!(result.is_error);
+            assert!(result.content.contains("disabled"));
+        }
+    }
+
+    #[tokio::test]
+    async fn web_fetch_asks_for_approval_on_unlisted_domain_and_honors_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = local_config("http://127.0.0.1:1");
+        config.web.allow_domains = Vec::new();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+        let ctx = context(dir.path(), config, approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let result = registry
+            .execute(
+                &call("web_fetch", json!({"url": "http://127.0.0.1:9/page"})),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("approval denied"));
+        let requests = approval.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].category, ApprovalCategory::WebAccess);
+    }
+
+    #[tokio::test]
+    async fn web_search_uses_searxng_server_and_returns_json_hits() {
+        let fixture = r#"{"results":[
+            {"title":"Rust","url":"https://www.rust-lang.org","content":"Language"}
+        ]}"#;
+        let (base, server) =
+            spawn_http_server(vec![(200, "application/json".into(), fixture.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+        let ctx = context(dir.path(), local_config(&base), approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let result = registry
+            .execute(
+                &call("web_search", json!({"query": "rust", "max_results": 1})),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        let hits: Vec<SearchHit> = serde_json::from_str(&result.content).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.rust-lang.org");
+        assert!(approval.requests().is_empty());
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn web_search_cloud_provider_checks_policy_before_missing_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = local_config("http://127.0.0.1:1");
+        config.web.search_provider = ConfiguredSearchProvider::Brave;
+        config.web.allow_domains = Vec::new();
+        config.web.api_key_env = Some("OCODE_TEST_MISSING_WEB_KEY_4C1B".into());
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+        let ctx = context(dir.path(), config, approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let result = registry
+            .execute(&call("web_search", json!({"query": "rust"})), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        assert!(result.content.contains("OCODE_TEST_MISSING_WEB_KEY_4C1B"));
+        let requests = approval.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].category, ApprovalCategory::WebAccess);
+        assert!(requests[0].description.contains("api.search.brave.com"));
+    }
+}

@@ -7,6 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 ocode-core.workspace = true
-ocode-config.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
