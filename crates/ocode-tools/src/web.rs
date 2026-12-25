@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use ocode_config::{FetchExtractor, SearchProvider as ConfiguredSearchProvider, WebConfig};
 use ocode_core::{OcodeError, Result, ToolCall, ToolResult, ToolSpec};
 use serde::{Deserialize, Serialize};
+use regex::Regex;
 use url::{Host, Url};
 
 use crate::tools::{approval_failure, arg_str, error_result, opt_u64};
@@ -17,6 +18,8 @@ const MAX_PARSE_ELEMENTS: usize = 50_000;
 const BRAVE_ENDPOINT: &str = "https://api.search.brave.com/res/v1/web/search";
 const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
+const BING_ENDPOINT: &str = "https://www.bing.com/search";
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 pub const UNTRUSTED_START: &str = "<<<UNTRUSTED WEB DATA>>>";
 pub const UNTRUSTED_END: &str = "<<<END UNTRUSTED WEB DATA>>>";
 
@@ -138,6 +141,7 @@ pub struct WebEndpoints {
     pub brave: String,
     pub tavily: String,
     pub exa: String,
+    pub bing: String,
 }
 
 impl Default for WebEndpoints {
@@ -146,6 +150,7 @@ impl Default for WebEndpoints {
             brave: BRAVE_ENDPOINT.to_owned(),
             tavily: TAVILY_ENDPOINT.to_owned(),
             exa: EXA_ENDPOINT.to_owned(),
+            bing: BING_ENDPOINT.to_owned(),
         }
     }
 }
@@ -203,28 +208,63 @@ impl WebClient {
 
     pub async fn search(&self, query: &str, max_results: usize) -> Result<Vec<SearchHit>> {
         let client = self.http()?.clone();
-        let provider: Box<dyn SearchProvider> = match self.config.search_provider {
-            ConfiguredSearchProvider::Searxng => Box::new(SearxngProvider {
-                client,
-                base_url: self.config.searxng_url.clone(),
-            }),
-            ConfiguredSearchProvider::Brave => Box::new(BraveProvider {
-                client,
-                endpoint: self.endpoints.brave.clone(),
-                api_key: read_api_key(&self.config)?,
-            }),
-            ConfiguredSearchProvider::Tavily => Box::new(TavilyProvider {
-                client,
-                endpoint: self.endpoints.tavily.clone(),
-                api_key: read_api_key(&self.config)?,
-            }),
-            ConfiguredSearchProvider::Exa => Box::new(ExaProvider {
-                client,
-                endpoint: self.endpoints.exa.clone(),
-                api_key: read_api_key(&self.config)?,
-            }),
+        let primary: Result<Vec<SearchHit>> = match self.config.search_provider {
+            ConfiguredSearchProvider::Searxng => {
+                let provider = SearxngProvider {
+                    client: client.clone(),
+                    base_url: self.config.searxng_url.clone(),
+                };
+                return match provider.search(query, max_results).await {
+                    Ok(hits) if !hits.is_empty() => Ok(hits),
+                    _ => self.search_with_bing(&client, query, max_results).await,
+                };
+            }
+            ConfiguredSearchProvider::Brave => match read_api_key(&self.config) {
+                Ok(api_key) => {
+                    let provider = BraveProvider {
+                        client: client.clone(),
+                        endpoint: self.endpoints.brave.clone(),
+                        api_key,
+                    };
+                    provider.search(query, max_results).await
+                }
+                Err(error) => Err(error),
+            },
+            ConfiguredSearchProvider::Tavily => match read_api_key(&self.config) {
+                Ok(api_key) => {
+                    let provider = TavilyProvider {
+                        client: client.clone(),
+                        endpoint: self.endpoints.tavily.clone(),
+                        api_key,
+                    };
+                    provider.search(query, max_results).await
+                }
+                Err(error) => Err(error),
+            },
+            ConfiguredSearchProvider::Exa => match read_api_key(&self.config) {
+                Ok(api_key) => {
+                    let provider = ExaProvider {
+                        client: client.clone(),
+                        endpoint: self.endpoints.exa.clone(),
+                        api_key,
+                    };
+                    provider.search(query, max_results).await
+                }
+                Err(error) => Err(error),
+            },
         };
-        provider.search(query, max_results).await
+        primary
+    }
+
+    async fn search_with_bing(
+        &self,
+        client: &reqwest::Client,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let request = bing_request(&self.endpoints.bing, query)?;
+        let body = send_planned(client, &request).await?;
+        parse_bing_html(&body, max_results)
     }
 
     pub async fn fetch(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
@@ -600,6 +640,120 @@ async fn send_planned(client: &reqwest::Client, request: &PlannedRequest) -> Res
         .text()
         .await
         .map_err(|error| OcodeError::Tool(format!("failed to read response body: {error}")))
+}
+
+fn bing_request(endpoint: &str, query: &str) -> Result<PlannedRequest> {
+    build_get(
+        endpoint,
+        vec![("q", query.to_owned())],
+        vec![
+            ("accept", "text/html"),
+            ("accept-language", "en-US,en;q=0.9"),
+            ("user-agent", BROWSER_USER_AGENT),
+        ],
+    )
+}
+
+fn parse_bing_html(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
+    let block_re = Regex::new(r#"(?s)<li class="b_algo".*?</li>"#)
+        .map_err(|error| OcodeError::Internal(error.to_string()))?;
+    let link_re = Regex::new(r#"(?s)<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#)
+        .map_err(|error| OcodeError::Internal(error.to_string()))?;
+    let snippet_re = Regex::new(r#"(?s)<p[^>]*>(.*?)</p>"#)
+        .map_err(|error| OcodeError::Internal(error.to_string()))?;
+    let tag_re =
+        Regex::new(r"<[^>]+>").map_err(|error| OcodeError::Internal(error.to_string()))?;
+    let mut hits = Vec::new();
+    for block in block_re.find_iter(body) {
+        let text = block.as_str();
+        let Some(link) = link_re.captures(text) else {
+            continue;
+        };
+        let raw_url = html_unescape(link.get(1).map_or("", |capture| capture.as_str()));
+        let url = decode_bing_url(&raw_url);
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            continue;
+        }
+        let title = clean_html_text(link.get(2).map_or("", |capture| capture.as_str()), &tag_re);
+        let snippet = snippet_re
+            .captures(text)
+            .map(|captures| {
+                clean_html_text(captures.get(1).map_or("", |capture| capture.as_str()), &tag_re)
+            })
+            .unwrap_or_default();
+        hits.push(SearchHit {
+            title,
+            url,
+            snippet,
+        });
+        if hits.len() >= max_results {
+            break;
+        }
+    }
+    Ok(hits)
+}
+
+fn clean_html_text(raw: &str, tag_re: &Regex) -> String {
+    let stripped = tag_re.replace_all(raw, "");
+    html_unescape(&stripped)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn html_unescape(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn decode_bing_url(url: &str) -> String {
+    if !url.contains("bing.com/ck/a") {
+        return url.to_owned();
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return url.to_owned();
+    };
+    let encoded = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "u")
+        .map(|(_, value)| value.into_owned());
+    let Some(payload) = encoded.as_deref().and_then(|value| value.strip_prefix("a1")) else {
+        return url.to_owned();
+    };
+    match base64url_decode(payload) {
+        Some(decoded) if decoded.starts_with("http") => decoded,
+        _ => url.to_owned(),
+    }
+}
+
+fn base64url_decode(input: &str) -> Option<String> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut accumulator: u32 = 0;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        } as u32;
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buffer.push((accumulator >> bits) as u8);
+            accumulator &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(buffer).ok()
 }
 
 struct SearxngProvider {
@@ -1148,6 +1302,44 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].snippet, "Language");
         assert!(parse_exa("null", 3).is_err());
+    }
+
+    #[test]
+    fn bing_request_and_parser_decode_redirect_urls() {
+        let request = bing_request(BING_ENDPOINT, "rust lang").unwrap();
+        assert!(request.url.starts_with("https://www.bing.com/search?"));
+        assert!(request.url.contains("q=rust+lang"));
+        let html = concat!(
+            r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&amp;&amp;p=x&amp;u=a1aHR0cHM6Ly9ydXN0LWxhbmcub3JnLw&amp;ntb=1">Rust <strong>Lang</strong></a></h2>"#,
+            "<p class=\"b_lineclamp2\">Fast &amp; safe systems language</p></li>",
+            r#"<li class="b_algo"><h2><a href="https://example.com/direct">Direct</a></h2><p>Snippet</p></li></ol>"#
+        );
+        let hits = parse_bing_html(html, 5).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, "https://rust-lang.org/");
+        assert_eq!(hits[0].title, "Rust Lang");
+        assert_eq!(hits[0].snippet, "Fast & safe systems language");
+        assert_eq!(hits[1].url, "https://example.com/direct");
+    }
+
+    #[tokio::test]
+    async fn search_falls_back_to_bing_when_searxng_is_unavailable() {
+        let html = r#"<li class="b_algo"><h2><a href="https://www.rust-lang.org/">Rust</a></h2><p>Fast language</p></li>"#;
+        let (base, _server) =
+            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let config = WebConfig {
+            searxng_url: "http://127.0.0.1:1".into(),
+            ..WebConfig::default()
+        };
+        let endpoints = WebEndpoints {
+            bing: base,
+            ..WebEndpoints::default()
+        };
+        let client = WebClient::with_endpoints(config, endpoints);
+        let hits = client.search("rust", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://www.rust-lang.org/");
+        assert_eq!(hits[0].title, "Rust");
     }
 
     #[test]
