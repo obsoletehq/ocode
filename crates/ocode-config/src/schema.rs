@@ -427,6 +427,15 @@ impl Default for RoleConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebRenderer {
+    #[default]
+    Auto,
+    Http,
+    Moli,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WebConfig {
@@ -439,6 +448,8 @@ pub struct WebConfig {
     pub fetch_timeout_ms: u64,
     pub block_private_ips: bool,
     pub allow_domains: Vec<String>,
+    pub renderer: WebRenderer,
+    pub moli_bin: String,
 }
 
 impl Default for WebConfig {
@@ -459,6 +470,8 @@ impl Default for WebConfig {
                 "raw.githubusercontent.com".into(),
                 "developer.mozilla.org".into(),
             ],
+            renderer: WebRenderer::Auto,
+            moli_bin: "moli".into(),
         }
     }
 }

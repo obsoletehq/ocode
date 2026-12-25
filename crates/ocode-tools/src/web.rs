@@ -3,7 +3,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ocode_config::{FetchExtractor, SearchProvider as ConfiguredSearchProvider, WebConfig};
+use ocode_config::{
+    FetchExtractor, SearchProvider as ConfiguredSearchProvider, WebConfig, WebRenderer,
+};
 use ocode_core::{OcodeError, Result, ToolCall, ToolResult, ToolSpec};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,7 @@ pub struct FetchedPage {
     pub title: Option<String>,
     pub markdown: String,
     pub truncated: bool,
+    pub html: bool,
 }
 
 #[async_trait]
@@ -272,6 +275,73 @@ impl WebClient {
 
     pub async fn fetch(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
         let parsed = validate_url(url, self.config.block_private_ips)?;
+        if self.config.renderer == WebRenderer::Moli {
+            return self.fetch_with_moli(url, max_bytes).await;
+        }
+        let page = self.fetch_http(parsed, url, max_bytes).await;
+        if self.config.renderer == WebRenderer::Http {
+            return page;
+        }
+        match page {
+            Ok(page) if !needs_render(&page) => Ok(page),
+            Ok(page) => match self.fetch_with_moli(url, max_bytes).await {
+                Ok(rendered) if rendered.markdown.len() > page.markdown.len() => Ok(rendered),
+                _ => Ok(page),
+            },
+            Err(error) => match self.fetch_with_moli(url, max_bytes).await {
+                Ok(rendered) => Ok(rendered),
+                Err(_) => Err(error),
+            },
+        }
+    }
+
+    async fn fetch_with_moli(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
+        let limit = max_bytes
+            .unwrap_or(self.config.fetch_max_bytes)
+            .min(self.config.fetch_max_bytes);
+        let output = tokio::time::timeout(
+            Duration::from_millis(self.config.fetch_timeout_ms.max(1)),
+            tokio::process::Command::new(&self.config.moli_bin)
+                .args(["fetch", "--dump", "markdown", "--wait", "done", url])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await
+        .map_err(|_| {
+            OcodeError::Tool(format!("{} timed out fetching {url}", self.config.moli_bin))
+        })?
+        .map_err(|error| {
+            OcodeError::Tool(format!(
+                "{} could not render {url}: {error}",
+                self.config.moli_bin
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(OcodeError::Tool(format!(
+                "{} exited with {} for {url}: {}",
+                self.config.moli_bin,
+                output.status,
+                stderr.trim()
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (body, truncated) = cap_text(&text, limit);
+        Ok(FetchedPage {
+            url: url.to_owned(),
+            title: None,
+            markdown: strip_ansi(&body).trim().to_owned(),
+            truncated,
+            html: false,
+        })
+    }
+
+    async fn fetch_http(
+        &self,
+        parsed: Url,
+        url: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<FetchedPage> {
         let response = self
             .http()?
             .get(parsed)
@@ -299,6 +369,7 @@ impl WebClient {
             .min(self.config.fetch_max_bytes);
         let (body, truncated) = read_body_capped(response, limit).await?;
         let text = String::from_utf8_lossy(&body);
+        let html = is_html_content(&content_type, &text);
         let (title, markdown) = extract_page(
             &text,
             &content_type,
@@ -310,8 +381,26 @@ impl WebClient {
             title,
             markdown,
             truncated,
+            html,
         })
     }
+}
+
+const MIN_RENDER_CHARS: usize = 400;
+
+fn needs_render(page: &FetchedPage) -> bool {
+    page.html && page.markdown.chars().count() < MIN_RENDER_CHARS
+}
+
+fn cap_text(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
 }
 
 fn build_http_client(config: &WebConfig) -> Result<reqwest::Client> {
@@ -1235,6 +1324,7 @@ mod tests {
         let mut config = Config::default();
         config.optimization.rtk_enabled = false;
         config.web.enabled = true;
+        config.web.renderer = WebRenderer::Http;
         config.web.block_private_ips = false;
         config.web.searxng_url = base_url.to_owned();
         config.web.allow_domains = vec!["127.0.0.1".into()];
@@ -1793,5 +1883,70 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("image/png"), "{error}");
         assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_renders_with_moli_when_http_is_blocked() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-moli");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '# Rendered\\n\\nForecast: light rain tomorrow\\n'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.moli_bin = script.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("Forecast: light rain tomorrow"),
+            "{}",
+            page.markdown
+        );
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_render_falls_back_to_http_when_moli_is_missing() {
+        let html =
+            "<html><head><title>App</title></head><body><div id=\"root\"></div></body></html>";
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.moli_bin = "/nonexistent/moli-binary".into();
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch(&format!("{base}/app"), None).await.unwrap();
+        assert!(page.html);
+        assert!(page.markdown.contains("title: App"), "{}", page.markdown);
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn moli_renderer_can_be_forced_without_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-moli");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'rendered text only'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config("http://127.0.0.1:1");
+        config.web.renderer = WebRenderer::Moli;
+        config.web.moli_bin = script.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch("https://example.com", None).await.unwrap();
+        assert_eq!(page.markdown, "rendered text only");
     }
 }

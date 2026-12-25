@@ -11,7 +11,7 @@ pub use schema::{
     Config, ConfigScope, CuBackend, Dialect, FetchExtractor, GithubConfig, MaxParallel,
     MaxTokensField, OptimizationConfig, PolicyConfig, PromptsConfig, ProviderConfig, RoleConfig,
     RuntimeConfig, SearchProvider, SubagentsConfig, TasteConfig, ToolsConfig, WebConfig,
-    WorkflowConfig,
+    WebRenderer, WorkflowConfig,
 };
 
 use std::path::Path;
