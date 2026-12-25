@@ -40,7 +40,11 @@ impl ContentBlock {
         Self::Text { text: text.into() }
     }
 
-    pub fn tool_use(id: impl Into<String>, name: impl Into<String>, input: serde_json::Value) -> Self {
+    pub fn tool_use(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        input: serde_json::Value,
+    ) -> Self {
         Self::ToolUse {
             id: id.into(),
             name: name.into(),

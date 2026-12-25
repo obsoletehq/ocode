@@ -13,6 +13,7 @@ path = "src/main.rs"
 ocode-core.workspace = true
 ocode-config.workspace = true
 ocode-tools.workspace = true
+ocode-policy.workspace = true
 ocode-runtime.workspace = true
 ocode-protocol.workspace = true
 ocode-git.workspace = true

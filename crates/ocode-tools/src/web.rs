@@ -5,8 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ocode_config::{FetchExtractor, SearchProvider as ConfiguredSearchProvider, WebConfig};
 use ocode_core::{OcodeError, Result, ToolCall, ToolResult, ToolSpec};
-use serde::{Deserialize, Serialize};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::tools::{approval_failure, arg_str, error_result, opt_u64};
@@ -122,7 +122,10 @@ fn redirect_policy(block_private: bool) -> reqwest::redirect::Policy {
 
 fn check_redirect_target(target: &Url, block_private: bool) -> std::result::Result<(), String> {
     if target.scheme() != "http" && target.scheme() != "https" {
-        return Err(format!("redirect to unsupported scheme {:?}", target.scheme()));
+        return Err(format!(
+            "redirect to unsupported scheme {:?}",
+            target.scheme()
+        ));
     }
     if block_private {
         if let Some(host) = target.host() {
@@ -197,9 +200,9 @@ impl WebClient {
     }
 
     fn http(&self) -> Result<&reqwest::Client> {
-        let entry = self.client.get_or_init(|| {
-            build_http_client(&self.config).map_err(|error| error.to_string())
-        });
+        let entry = self
+            .client
+            .get_or_init(|| build_http_client(&self.config).map_err(|error| error.to_string()));
         match entry {
             Ok(client) => Ok(client),
             Err(message) => Err(OcodeError::Tool(message.clone())),
@@ -462,10 +465,7 @@ fn brave_request(
 ) -> Result<PlannedRequest> {
     build_get(
         endpoint,
-        vec![
-            ("q", query.to_owned()),
-            ("count", max_results.to_string()),
-        ],
+        vec![("q", query.to_owned()), ("count", max_results.to_string())],
         vec![
             ("accept", "application/json"),
             ("x-subscription-token", api_key),
@@ -661,8 +661,7 @@ fn parse_bing_html(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
         .map_err(|error| OcodeError::Internal(error.to_string()))?;
     let snippet_re = Regex::new(r#"(?s)<p[^>]*>(.*?)</p>"#)
         .map_err(|error| OcodeError::Internal(error.to_string()))?;
-    let tag_re =
-        Regex::new(r"<[^>]+>").map_err(|error| OcodeError::Internal(error.to_string()))?;
+    let tag_re = Regex::new(r"<[^>]+>").map_err(|error| OcodeError::Internal(error.to_string()))?;
     let mut hits = Vec::new();
     for block in block_re.find_iter(body) {
         let text = block.as_str();
@@ -678,7 +677,10 @@ fn parse_bing_html(body: &str, max_results: usize) -> Result<Vec<SearchHit>> {
         let snippet = snippet_re
             .captures(text)
             .map(|captures| {
-                clean_html_text(captures.get(1).map_or("", |capture| capture.as_str()), &tag_re)
+                clean_html_text(
+                    captures.get(1).map_or("", |capture| capture.as_str()),
+                    &tag_re,
+                )
             })
             .unwrap_or_default();
         hits.push(SearchHit {
@@ -722,7 +724,10 @@ fn decode_bing_url(url: &str) -> String {
         .query_pairs()
         .find(|(key, _)| key == "u")
         .map(|(_, value)| value.into_owned());
-    let Some(payload) = encoded.as_deref().and_then(|value| value.strip_prefix("a1")) else {
+    let Some(payload) = encoded
+        .as_deref()
+        .and_then(|value| value.strip_prefix("a1"))
+    else {
         return url.to_owned();
     };
     match base64url_decode(payload) {
@@ -940,7 +945,10 @@ impl Tool for WebSearchTool {
         match client.search(&query, max_results).await {
             Ok(hits) => match serde_json::to_string(&hits) {
                 Ok(body) => Ok(ToolResult::ok(call.id.clone(), body)),
-                Err(error) => Ok(error_result(call, format!("failed to encode hits: {error}"))),
+                Err(error) => Ok(error_result(
+                    call,
+                    format!("failed to encode hits: {error}"),
+                )),
             },
             Err(error) => Ok(error_result(call, error.to_string())),
         }
@@ -993,7 +1001,10 @@ impl Tool for WebFetchTool {
         }
         let client = WebClient::new(ctx.config.web.clone());
         match client.fetch(&url, max_bytes).await {
-            Ok(page) => Ok(ToolResult::ok(call.id.clone(), wrap_untrusted(&page.markdown))),
+            Ok(page) => Ok(ToolResult::ok(
+                call.id.clone(),
+                wrap_untrusted(&page.markdown),
+            )),
             Err(error) => Ok(error_result(call, error.to_string())),
         }
     }
@@ -1015,6 +1026,8 @@ async fn authorize_domain(ctx: &ToolContext, call: &ToolCall, domain: &str) -> O
                     category,
                     description: reason.clone(),
                     command: None,
+                    tool: call.name.clone(),
+                    subject: domain.to_owned(),
                 })
                 .await;
             approval_failure(call, decision, &reason)
@@ -1236,8 +1249,7 @@ mod tests {
 
     #[test]
     fn brave_request_sends_subscription_header_and_parser_maps_results() {
-        let request =
-            brave_request(BRAVE_ENDPOINT, "rust", 3, "brave-key").unwrap();
+        let request = brave_request(BRAVE_ENDPOINT, "rust", 3, "brave-key").unwrap();
         assert_eq!(request.method, reqwest::Method::GET);
         assert!(request.url.starts_with(BRAVE_ENDPOINT));
         assert!(request.url.contains("q=rust"));
@@ -1325,8 +1337,7 @@ mod tests {
     #[tokio::test]
     async fn search_falls_back_to_bing_when_searxng_is_unavailable() {
         let html = r#"<li class="b_algo"><h2><a href="https://www.rust-lang.org/">Rust</a></h2><p>Fast language</p></li>"#;
-        let (base, _server) =
-            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let (base, _server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
         let config = WebConfig {
             searxng_url: "http://127.0.0.1:1".into(),
             ..WebConfig::default()
@@ -1353,7 +1364,11 @@ mod tests {
 
         config.api_key_env = Some("OCODE_TEST_MISSING_WEB_KEY_9F3A".into());
         let error = read_api_key(&config).unwrap_err();
-        assert!(error.to_string().contains("OCODE_TEST_MISSING_WEB_KEY_9F3A"));
+        assert!(
+            error
+                .to_string()
+                .contains("OCODE_TEST_MISSING_WEB_KEY_9F3A")
+        );
     }
 
     #[test]
@@ -1372,7 +1387,10 @@ mod tests {
         for extractor in [FetchExtractor::Legible, FetchExtractor::DomSmoothie] {
             let (_, markdown) =
                 extract_markdown(&cleaned, "https://example.com/page", extractor).unwrap();
-            assert!(markdown.contains("Heading"), "extractor {extractor:?} lost content");
+            assert!(
+                markdown.contains("Heading"),
+                "extractor {extractor:?} lost content"
+            );
             assert!(!markdown.contains("window.secret"));
             assert!(!markdown.contains(".hidden"));
             assert!(!markdown.contains("<script"));
@@ -1388,8 +1406,7 @@ mod tests {
             "<html><head><title>Page</title></head><body>",
             "<article><p>Hello world</p></article></body></html>"
         );
-        let (base, server) =
-            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
         let mut config = local_config(&base);
         config.web.fetch_max_bytes = 64;
         let client = WebClient::new(config.web.clone());
@@ -1398,12 +1415,14 @@ mod tests {
         assert_eq!(page.url, format!("{base}/page"));
         assert!(server.await.unwrap() == 1);
 
-        let (base, server) =
-            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
         let mut config = local_config(&base);
         config.web.fetch_max_bytes = 4096;
         let client = WebClient::new(config.web.clone());
-        let page = client.fetch(&format!("{base}/page"), Some(4096)).await.unwrap();
+        let page = client
+            .fetch(&format!("{base}/page"), Some(4096))
+            .await
+            .unwrap();
         assert!(!page.truncated);
         assert!(page.markdown.contains("Hello world"));
         assert_eq!(page.title.as_deref(), Some("Page"));
@@ -1427,15 +1446,17 @@ mod tests {
             "<html><head><title>Page</title></head><body>",
             "<article><h1>Title</h1><p>Body text</p></article></body></html>"
         );
-        let (base, server) =
-            spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
         let dir = tempfile::tempdir().unwrap();
         let approval = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
         let ctx = context(dir.path(), local_config(&base), approval.clone());
         let mut registry = ToolRegistry::new();
         register_web_tools(&mut registry);
         let result = registry
-            .execute(&call("web_fetch", json!({"url": format!("{base}/doc")})), &ctx)
+            .execute(
+                &call("web_fetch", json!({"url": format!("{base}/doc")})),
+                &ctx,
+            )
             .await
             .unwrap();
         assert!(!result.is_error, "{}", result.content);

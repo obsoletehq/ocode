@@ -3,6 +3,8 @@
 pub mod agent;
 pub mod approval;
 pub mod chat;
+pub mod chat_store;
+pub mod profiles;
 pub mod prompts;
 pub mod runner;
 pub mod scheduler;
@@ -11,6 +13,7 @@ pub mod taste_bridge;
 
 pub use approval::{ApprovalRouter, AutoApprovalBroker, PrConfirmRouter, ProtocolApprovalBroker};
 pub use chat::ChatSession;
+pub use chat_store::{ChatStore, ChatSummary, ChatTranscript};
 pub use runner::{StartTask, SubagentReport, TaskManager, TaskSummary};
 pub use scheduler::SubagentScheduler;
 pub use sessions::{SessionsDb, TaskRecord};

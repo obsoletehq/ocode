@@ -52,6 +52,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn asks_user_for_input_catches_menus_and_questions() {
+        assert!(asks_user_for_input("Which file should I edit?"));
+        assert!(asks_user_for_input("Pick one:\nA) red\nB) blue"));
+        assert!(!asks_user_for_input("Done. The file was written."));
+        assert!(!asks_user_for_input(""));
+    }
+
+    #[test]
     fn menu_detection_catches_letter_options_and_questions() {
         assert!(looks_like_decision_menu(
             "One decision:\n\n**A.** squash\n**B.** keep\n\nWhich do you want?"
@@ -68,6 +76,16 @@ pub enum AgentStop {
     MaxSteps,
     PausedBudget,
     Cancelled,
+    AwaitingInput,
+}
+
+/// True when the assistant's text asks the user to answer rather than finishing the work.
+pub fn asks_user_for_input(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return false;
+    }
+    looks_like_decision_menu(trimmed) || trimmed.ends_with('?')
 }
 
 pub struct AgentOutcome {
@@ -93,6 +111,7 @@ pub struct AgentLoopParams<'a> {
     pub context_window: u32,
     pub inbox: &'a std::sync::Mutex<Vec<String>>,
     pub emit_deltas: bool,
+    pub interactive: bool,
 }
 
 pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome> {
@@ -112,6 +131,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
         context_window,
         inbox,
         emit_deltas,
+        interactive,
     } = params;
 
     let tool_specs = registry.specs();
@@ -222,10 +242,25 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 text: String::new(),
             });
         }
+        if interactive && asks_user_for_input(&assistant_text) {
+            let text_only: Vec<ContentBlock> = assistant_message
+                .content
+                .iter()
+                .filter(|block| !matches!(block, ContentBlock::ToolUse { .. }))
+                .cloned()
+                .collect();
+            messages.push(Message::new(Role::Assistant, text_only));
+            return Ok(AgentOutcome {
+                stop: AgentStop::AwaitingInput,
+                summary: last_text.clone(),
+                messages,
+                steps,
+            });
+        }
         messages.push(assistant_message);
 
         if tool_calls.is_empty() {
-            if nudges < MAX_MENU_NUDGES && looks_like_decision_menu(&last_text) {
+            if !interactive && nudges < MAX_MENU_NUDGES && looks_like_decision_menu(&last_text) {
                 nudges += 1;
                 messages.push(Message::user(MENU_NUDGE));
                 continue;

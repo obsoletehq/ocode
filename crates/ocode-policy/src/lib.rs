@@ -1,10 +1,18 @@
 //! Approval guard: path canonicalization, command risk heuristics, and env scrubbing.
 
+mod rules;
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use ocode_config::PolicyConfig;
 use ocode_core::{ApprovalCategory, PolicyMode};
+
+pub use rules::{
+    PermissionRule, RuleEffect, always_rule, append_rule, evaluate as evaluate_rules, load_rules,
+    parse_rules, rules_path, wildcard_match,
+};
 
 const MAX_NESTING_DEPTH: usize = 8;
 
@@ -15,11 +23,12 @@ pub enum PolicyDecision {
     Deny(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PolicyEngine {
     config: PolicyConfig,
     workspace_root: PathBuf,
     secret_env_keys: Vec<String>,
+    rules: Mutex<Vec<PermissionRule>>,
 }
 
 impl PolicyEngine {
@@ -28,11 +37,44 @@ impl PolicyEngine {
         workspace_root: PathBuf,
         secret_env_keys: Vec<String>,
     ) -> Self {
+        let root = canonicalize_path(&workspace_root);
+        let mut rules: Vec<PermissionRule> = config
+            .rules
+            .iter()
+            .filter_map(|raw| PermissionRule::parse(raw).ok())
+            .collect();
+        rules.extend(load_rules(&root));
         Self {
             config,
-            workspace_root: canonicalize_path(&workspace_root),
+            workspace_root: root,
             secret_env_keys,
+            rules: Mutex::new(rules),
         }
+    }
+
+    pub fn allow_always(&self, rule: &PermissionRule) -> Result<(), String> {
+        append_rule(&self.workspace_root, rule)?;
+        if let Ok(mut rules) = self.rules.lock() {
+            rules.push(rule.clone());
+        }
+        Ok(())
+    }
+
+    fn rule_decision(&self, tool: &str, subject: &str) -> Option<PolicyDecision> {
+        let effect = {
+            let rules = self.rules.lock().ok()?;
+            evaluate_rules(&rules, tool, subject)?
+        };
+        Some(match effect {
+            RuleEffect::Allow => PolicyDecision::Allow,
+            RuleEffect::Ask => PolicyDecision::Ask(
+                ApprovalCategory::PermissionRule,
+                format!("permission rule requires approval: {tool}: {subject}"),
+            ),
+            RuleEffect::Deny => {
+                PolicyDecision::Deny(format!("permission rule denied: {tool}: {subject}"))
+            }
+        })
     }
 
     pub fn is_bypass(&self) -> bool {
@@ -44,6 +86,28 @@ impl PolicyEngine {
     }
 
     pub fn check_path(&self, path: &Path, write: bool) -> PolicyDecision {
+        self.check_path_for(if write { "write" } else { "read" }, path, write)
+    }
+
+    pub fn path_subject(&self, path: &Path) -> String {
+        let joined = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.workspace_root.join(path)
+        };
+        let resolved = canonicalize_path(&joined);
+        match resolved.strip_prefix(&self.workspace_root) {
+            Ok(relative) if !relative.as_os_str().is_empty() => {
+                relative.to_string_lossy().into_owned()
+            }
+            _ => path.to_string_lossy().into_owned(),
+        }
+    }
+
+    pub fn check_path_for(&self, tool: &str, path: &Path, write: bool) -> PolicyDecision {
+        if let Some(decision) = self.rule_decision(tool, &self.path_subject(path)) {
+            return decision;
+        }
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -72,6 +136,21 @@ impl PolicyEngine {
     }
 
     pub fn check_command(&self, command: &str) -> PolicyDecision {
+        self.check_command_for("shell", command)
+    }
+
+    pub fn check_command_for(&self, tool: &str, command: &str) -> PolicyDecision {
+        if !(self.is_bypass() && self.config.ignore_deny_on_bypass) {
+            let segments = segment_tokens(command);
+            if let Some(entry) = self.matching_deny_command(&segments) {
+                return PolicyDecision::Deny(format!(
+                    "command matches deny_commands entry {entry:?}"
+                ));
+            }
+        }
+        if let Some(decision) = self.rule_decision(tool, command) {
+            return decision;
+        }
         self.check_command_depth(command, 0)
     }
 
@@ -802,5 +881,105 @@ mod tests {
         assert_eq!(engine.approval_timeout_ms(), 1234);
         let bypass = policy_engine(PolicyMode::Bypass, &root);
         assert!(bypass.is_bypass());
+    }
+    #[test]
+    fn allow_rule_skips_shell_risk_approval_and_deny_rule_blocks_edits() {
+        let (_dir, root, _outside) = workspace();
+        let config = PolicyConfig {
+            rules: vec![
+                "allow shell: git push *".into(),
+                "deny edit: secrets/*".into(),
+                "ask edit: src/*".into(),
+            ],
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert_eq!(
+            engine.check_command("git push origin main"),
+            PolicyDecision::Allow
+        );
+        assert_eq!(engine.check_command("git status"), PolicyDecision::Allow);
+        assert!(matches!(
+            engine.check_path_for("edit", Path::new("secrets/key.txt"), true),
+            PolicyDecision::Deny(_)
+        ));
+        assert!(matches!(
+            engine.check_path_for("edit", Path::new("src/main.rs"), true),
+            PolicyDecision::Ask(ApprovalCategory::PermissionRule, _)
+        ));
+        assert_eq!(
+            engine.check_path_for("read", Path::new("secrets/key.txt"), false),
+            PolicyDecision::Allow
+        );
+        let other = PolicyEngine::new(PolicyConfig::default(), root.to_path_buf(), Vec::new());
+        assert!(matches!(
+            other.check_command("git push origin main"),
+            PolicyDecision::Ask(ApprovalCategory::GitPush, _)
+        ));
+    }
+
+    #[test]
+    fn allow_always_persists_project_rule_for_a_fresh_engine() {
+        let (_dir, root, _outside) = workspace();
+        let config = PolicyConfig::default();
+        let engine = PolicyEngine::new(config.clone(), root.to_path_buf(), Vec::new());
+        assert!(matches!(
+            engine.check_command("git push origin main"),
+            PolicyDecision::Ask(ApprovalCategory::GitPush, _)
+        ));
+        let rule = always_rule("shell", "git push origin main");
+        assert_eq!(rule.render(), "allow shell: git push *");
+        engine.allow_always(&rule).unwrap();
+        assert_eq!(
+            engine.check_command("git push origin main"),
+            PolicyDecision::Allow
+        );
+        let saved = std::fs::read_to_string(rules_path(&root)).unwrap();
+        assert_eq!(saved.trim(), "allow shell: git push *");
+        let reloaded = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert_eq!(
+            reloaded.check_command("git push origin main"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn config_rules_are_overridden_by_project_rules() {
+        let (_dir, root, _outside) = workspace();
+        std::fs::create_dir_all(root.join(".ocode")).unwrap();
+        std::fs::write(
+            rules_path(&root),
+            "# project rules
+allow shell: git push *
+",
+        )
+        .unwrap();
+        let config = PolicyConfig {
+            rules: vec!["deny shell: git push *".into()],
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert_eq!(
+            engine.check_command("git push origin main"),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn hard_deny_commands_win_over_allow_rules() {
+        let (_dir, root, _outside) = workspace();
+        let config = PolicyConfig {
+            rules: vec!["allow shell: *".into()],
+            ..PolicyConfig::default()
+        };
+        let engine = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert!(matches!(
+            engine.check_command("sudo rm -rf /"),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            engine.check_command("git push origin main"),
+            PolicyDecision::Allow
+        );
     }
 }

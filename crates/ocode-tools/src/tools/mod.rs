@@ -1,8 +1,10 @@
 mod config;
 mod diagnostics;
+mod ergo;
 mod exec;
 mod fs;
 mod search;
+mod skill;
 mod taste;
 mod todo_tools;
 
@@ -30,6 +32,12 @@ pub fn register_builtins(registry: &mut ToolRegistry) {
     registry.register(Box::new(todo_tools::TodoReadTool));
     registry.register(Box::new(todo_tools::TodoWriteTool));
     registry.register(Box::new(todo_tools::TodoUpdateTool));
+    registry.register(Box::new(ergo::ReadTool));
+    registry.register(Box::new(ergo::EditTool));
+    registry.register(Box::new(ergo::GlobTool));
+    registry.register(Box::new(ergo::GrepTool));
+    registry.register(Box::new(ergo::ShellTool));
+    registry.register(Box::new(skill::SkillTool));
     crate::web::register_web_tools(registry);
     #[cfg(feature = "computer-use")]
     crate::computer_use::register_computer_use(registry);
@@ -88,21 +96,24 @@ pub(crate) async fn authorize_path(
     path: &Path,
     write: bool,
 ) -> Option<ToolResult> {
-    match ctx.policy.check_path(path, write) {
+    match ctx.policy.check_path_for(&call.name, path, write) {
         PolicyDecision::Allow => None,
         PolicyDecision::Deny(reason) => {
             Some(error_result(call, format!("policy denied: {reason}")))
         }
         PolicyDecision::Ask(category, reason) => {
+            let subject = ctx.policy.path_subject(path);
             let decision = ctx
                 .approval
                 .request(ApprovalRequest {
                     category,
                     description: reason.clone(),
                     command: None,
+                    tool: call.name.clone(),
+                    subject: subject.clone(),
                 })
                 .await;
-            approval_failure(call, decision, &reason)
+            approval_outcome(ctx, call, decision, &reason, Some(&subject))
         }
     }
 }
@@ -112,7 +123,7 @@ pub(crate) async fn authorize_command(
     call: &ToolCall,
     command: &str,
 ) -> Option<ToolResult> {
-    match ctx.policy.check_command(command) {
+    match ctx.policy.check_command_for(&call.name, command) {
         PolicyDecision::Allow => None,
         PolicyDecision::Deny(reason) => {
             Some(error_result(call, format!("policy denied: {reason}")))
@@ -124,10 +135,33 @@ pub(crate) async fn authorize_command(
                     category,
                     description: reason.clone(),
                     command: Some(command.to_owned()),
+                    tool: call.name.clone(),
+                    subject: command.to_owned(),
                 })
                 .await;
-            approval_failure(call, decision, &reason)
+            approval_outcome(ctx, call, decision, &reason, Some(command))
         }
+    }
+}
+
+fn approval_outcome(
+    ctx: &ToolContext,
+    call: &ToolCall,
+    decision: ApprovalDecision,
+    reason: &str,
+    subject: Option<&str>,
+) -> Option<ToolResult> {
+    if decision != ApprovalDecision::ApproveAlways {
+        return approval_failure(call, decision, reason);
+    }
+    let subject = subject?;
+    let rule = ocode_policy::always_rule(&call.name, subject);
+    match ctx.policy.allow_always(&rule) {
+        Ok(()) => None,
+        Err(error) => Some(error_result(
+            call,
+            format!("approval was not saved as a rule: {error}"),
+        )),
     }
 }
 
@@ -137,7 +171,7 @@ pub(crate) fn approval_failure(
     reason: &str,
 ) -> Option<ToolResult> {
     match decision {
-        ApprovalDecision::Approve => None,
+        ApprovalDecision::Approve | ApprovalDecision::ApproveAlways => None,
         ApprovalDecision::Deny => Some(error_result(call, format!("approval denied: {reason}"))),
         ApprovalDecision::Timeout => {
             Some(error_result(call, format!("approval timed out: {reason}")))

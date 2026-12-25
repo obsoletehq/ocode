@@ -31,8 +31,9 @@ impl SessionsDb {
             path: path.to_path_buf(),
         };
         let connection = db.connect()?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS tasks (
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY,
                 mode TEXT NOT NULL,
                 prompt TEXT NOT NULL,
@@ -42,8 +43,8 @@ impl SessionsDb {
                 owner_pid INTEGER,
                 updated_at INTEGER NOT NULL
             );",
-        )
-        .map_err(map_sqlite)?;
+            )
+            .map_err(map_sqlite)?;
         Ok(db)
     }
 
@@ -111,9 +112,7 @@ impl SessionsDb {
                  FROM tasks ORDER BY updated_at DESC",
             )
             .map_err(map_sqlite)?;
-        let rows = statement
-            .query_map([], row_to_record)
-            .map_err(map_sqlite)?;
+        let rows = statement.query_map([], row_to_record).map_err(map_sqlite)?;
         let mut records = Vec::new();
         for row in rows {
             records.push(row.map_err(map_sqlite)??);

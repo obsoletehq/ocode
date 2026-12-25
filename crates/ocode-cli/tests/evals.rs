@@ -50,7 +50,9 @@ struct MockServer {
 }
 
 impl MockServer {
-    async fn start(responder: impl Fn(&Value, &mut HashMap<String, usize>) -> Reply + Send + Sync + 'static) -> Self {
+    async fn start(
+        responder: impl Fn(&Value, &mut HashMap<String, usize>) -> Reply + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -270,7 +272,9 @@ fn test_key() {
     }
 }
 
-fn first_file_write_script(worker_calls: usize) -> impl Fn(&Value, &mut HashMap<String, usize>) -> Reply {
+fn first_file_write_script(
+    worker_calls: usize,
+) -> impl Fn(&Value, &mut HashMap<String, usize>) -> Reply {
     move |request, counts| {
         let model = request["model"].as_str().unwrap_or("");
         match model {
@@ -304,18 +308,28 @@ async fn eval_direct_answer_without_edits() {
     let mock = MockServer::start(|_, _| Reply::sse(sse_text("The answer is 42."))).await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(RecordingSink::new());
-    let manager = TaskManager::new(build_config(&mock.base_url, "gh"), dir.path().to_path_buf(), sink.clone()).unwrap();
+    let manager = TaskManager::new(
+        build_config(&mock.base_url, "gh"),
+        dir.path().to_path_buf(),
+        sink.clone(),
+    )
+    .unwrap();
     let task_id = manager
         .start(StartTask {
             task_id: None,
             prompt: "What is the answer?".into(),
             mode: Some(WorkflowMode::Direct),
             cwd: None,
+            agent: None,
         })
         .unwrap();
     let status = manager.wait(&task_id).await.unwrap();
     assert_eq!(status, TaskStatus::Completed);
-    assert!(sink.events().iter().any(|event| matches!(event, Event::TaskCompleted { .. })));
+    assert!(
+        sink.events()
+            .iter()
+            .any(|event| matches!(event, Event::TaskCompleted { .. }))
+    );
     assert!(!dir.path().join("hello.txt").exists());
 }
 
@@ -325,18 +339,27 @@ async fn eval_targeted_patch_creates_file() {
     let mock = MockServer::start(first_file_write_script(2)).await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(RecordingSink::new());
-    let manager = TaskManager::new(build_config(&mock.base_url, "gh"), dir.path().to_path_buf(), sink.clone()).unwrap();
+    let manager = TaskManager::new(
+        build_config(&mock.base_url, "gh"),
+        dir.path().to_path_buf(),
+        sink.clone(),
+    )
+    .unwrap();
     let task_id = manager
         .start(StartTask {
             task_id: None,
             prompt: "Create hello.txt".into(),
             mode: Some(WorkflowMode::Direct),
             cwd: None,
+            agent: None,
         })
         .unwrap();
     let status = manager.wait(&task_id).await.unwrap();
     assert_eq!(status, TaskStatus::Completed);
-    assert_eq!(std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(), "hello world");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hello.txt")).unwrap(),
+        "hello world"
+    );
 }
 
 #[tokio::test]
@@ -385,19 +408,31 @@ async fn eval_parallel_subagents_both_write_files() {
     .await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(RecordingSink::new());
-    let manager = TaskManager::new(build_config(&mock.base_url, "gh"), dir.path().to_path_buf(), sink.clone()).unwrap();
+    let manager = TaskManager::new(
+        build_config(&mock.base_url, "gh"),
+        dir.path().to_path_buf(),
+        sink.clone(),
+    )
+    .unwrap();
     let task_id = manager
         .start(StartTask {
             task_id: None,
             prompt: "Write a.txt and b.txt with two subagents".into(),
             mode: Some(WorkflowMode::Direct),
             cwd: None,
+            agent: None,
         })
         .unwrap();
     let status = manager.wait(&task_id).await.unwrap();
     assert_eq!(status, TaskStatus::Completed);
-    assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "A");
-    assert_eq!(std::fs::read_to_string(dir.path().join("b.txt")).unwrap(), "B");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "A"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "B"
+    );
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -406,7 +441,11 @@ fn git(dir: &Path, args: &[&str]) {
         .args(args)
         .output()
         .unwrap();
-    assert!(status.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&status.stderr));
+    assert!(
+        status.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
 }
 
 fn init_repo() -> tempfile::TempDir {
@@ -462,12 +501,17 @@ async fn eval_pr_cycle_waits_for_confirmation_then_opens() {
             prompt: "Add hello.txt".into(),
             mode: Some(WorkflowMode::Pr),
             cwd: None,
+            agent: None,
         })
         .unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        if let Some(Event::PrReady { .. }) = sink.events().iter().find(|event| matches!(event, Event::PrReady { .. })) {
+        if let Some(Event::PrReady { .. }) = sink
+            .events()
+            .iter()
+            .find(|event| matches!(event, Event::PrReady { .. }))
+        {
             break;
         }
         if let Some(status) = manager.status_of(&task_id) {
@@ -475,7 +519,10 @@ async fn eval_pr_cycle_waits_for_confirmation_then_opens() {
                 panic!("task ended before pr.ready: {status:?}");
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for pr.ready");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pr.ready"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(!gh_log.exists(), "gh must not run before confirmation");
@@ -491,16 +538,24 @@ async fn eval_pr_cycle_waits_for_confirmation_then_opens() {
 #[tokio::test]
 async fn eval_cancel_stops_running_task() {
     test_key();
-    let mock = MockServer::start(|_, _| Reply::sse(sse_text("late")).delayed(Duration::from_secs(5))).await;
+    let mock =
+        MockServer::start(|_, _| Reply::sse(sse_text("late")).delayed(Duration::from_secs(5)))
+            .await;
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(RecordingSink::new());
-    let manager = TaskManager::new(build_config(&mock.base_url, "gh"), dir.path().to_path_buf(), sink.clone()).unwrap();
+    let manager = TaskManager::new(
+        build_config(&mock.base_url, "gh"),
+        dir.path().to_path_buf(),
+        sink.clone(),
+    )
+    .unwrap();
     let task_id = manager
         .start(StartTask {
             task_id: None,
             prompt: "slow".into(),
             mode: Some(WorkflowMode::Direct),
             cwd: None,
+            agent: None,
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -555,7 +610,10 @@ async fn serve_protocol_drives_task_and_replays_session() {
         if value["type"] == "task.completed" {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for task.completed");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for task.completed"
+        );
     }
     assert_eq!(events[0]["type"], "session.started");
     for pair in events.windows(2) {
@@ -597,7 +655,10 @@ async fn wait_for_requests(mock: &MockServer, expected: usize) {
         if mock._requests.lock().unwrap().len() >= expected {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for request {expected}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for request {expected}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -631,10 +692,7 @@ async fn chat_keeps_context_between_turns() {
         .unwrap();
     stdin.flush().await.unwrap();
     wait_for_requests(&mock, 1).await;
-    stdin
-        .write_all(b"what word did I say?\n")
-        .await
-        .unwrap();
+    stdin.write_all(b"what word did I say?\n").await.unwrap();
     stdin.flush().await.unwrap();
     wait_for_requests(&mock, 2).await;
     stdin.write_all(b"/exit\n").await.unwrap();
@@ -646,10 +704,12 @@ async fn chat_keeps_context_between_turns() {
     assert!(requests.len() >= 2, "expected two model requests");
     let second = requests[1].to_string();
     assert!(second.contains("remember the word pineapple"), "{second}");
-    assert!(second.contains("what did I say?") || second.contains("what word did I say?"), "{second}");
+    assert!(
+        second.contains("what did I say?") || second.contains("what word did I say?"),
+        "{second}"
+    );
     assert!(second.contains("noted"), "{second}");
 }
-
 
 #[tokio::test]
 async fn run_command_shows_prefixed_tool_line_and_prints_answer_once() {
@@ -671,7 +731,11 @@ async fn run_command_shows_prefixed_tool_line_and_prints_answer_once() {
         .output()
         .await
         .unwrap();
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("⊹ Write hello.txt"), "stdout was: {stdout}");
     assert_eq!(stdout.matches("done").count(), 1, "stdout was: {stdout}");
@@ -717,7 +781,11 @@ async fn run_command_truncates_long_command_with_ellipsis() {
         .output()
         .await
         .unwrap();
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.contains(&format!("⊹ Executing \"{expected_prefix}\"")),
@@ -776,7 +844,10 @@ async fn chat_formats_tool_calls_with_prefix() {
         .unwrap()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("\u{22b9} Write note.txt"), "stdout was: {stdout}");
+    assert!(
+        stdout.contains("\u{22b9} Write note.txt"),
+        "stdout was: {stdout}"
+    );
     assert!(!stdout.contains("-> write_file"), "stdout was: {stdout}");
     assert_eq!(stdout.matches("noted").count(), 1, "stdout was: {stdout}");
 }
@@ -792,7 +863,9 @@ async fn agent_nudges_past_decision_menu_instead_of_stopping() {
         let count = counts.entry("worker-model".to_owned()).or_insert(0);
         *count += 1;
         if *count == 1 {
-            Reply::sse(sse_text("One decision:\n\n**A.** squash\n**B.** keep\n\nWhich do you want?"))
+            Reply::sse(sse_text(
+                "One decision:\n\n**A.** squash\n**B.** keep\n\nWhich do you want?",
+            ))
         } else {
             Reply::sse(sse_text("All done, single commit pushed."))
         }
@@ -813,11 +886,607 @@ async fn agent_nudges_past_decision_menu_instead_of_stopping() {
         .output()
         .await
         .unwrap();
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("All done"), "stdout was: {stdout}");
     let requests = mock._requests.lock().unwrap();
-    assert!(requests.len() >= 2, "expected the agent to be nudged into a second turn");
+    assert!(
+        requests.len() >= 2,
+        "expected the agent to be nudged into a second turn"
+    );
     let second = requests[1].to_string();
-    assert!(second.contains("Do not end your turn with a menu"), "{second}");
+    assert!(
+        second.contains("Do not end your turn with a menu"),
+        "{second}"
+    );
+}
+
+fn sse_text_and_tool_call(text: &str, id: &str, name: &str, args: Value) -> String {
+    let text_chunk = json!({
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "mock",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]
+    });
+    let tool_chunk = json!({
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "mock",
+        "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}, "finish_reason": null}]
+    });
+    let stop = json!({
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "mock",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    });
+    sse_body(&[&text_chunk, &tool_chunk, &stop])
+}
+
+#[tokio::test]
+async fn chat_pauses_on_question_without_running_tools() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            Reply::sse(sse_text_and_tool_call(
+                "Which option do you want?\n\n**A.** red\n**B.** blue",
+                "call_1",
+                "write_file",
+                json!({"path": "color.txt", "content": "red"}),
+            ))
+        } else if *count == 2 {
+            Reply::sse(sse_tool_calls(&[(
+                "call_2",
+                "write_file",
+                json!({"path": "color.txt", "content": "red"}),
+            )]))
+        } else {
+            Reply::sse(sse_text("wrote red"))
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .arg("chat")
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"pick a color\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !dir.path().join("color.txt").exists(),
+        "tool call from a question turn must not run"
+    );
+    stdin.write_all(b"A\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 3).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stdin.write_all(b"/exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Which option do you want?"),
+        "stdout was: {stdout}"
+    );
+    assert!(
+        dir.path().join("color.txt").exists(),
+        "tool call must run after the user answered"
+    );
+    let requests = mock._requests.lock().unwrap();
+    assert!(requests.len() >= 2);
+    let second = requests[1].to_string();
+    assert!(second.contains("Which option do you want?"), "{second}");
+    assert!(
+        !second.contains("tool_calls"),
+        "the answered turn must be text only: {second}"
+    );
+}
+
+#[tokio::test]
+async fn chat_sessions_persist_and_resume() {
+    test_key();
+    let mock = MockServer::start(|_, _| Reply::sse(sse_text("noted"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .arg("chat")
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"remember the word pineapple\n")
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stdin.write_all(b"/exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["session", "list", "--json"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(listed.status.success());
+    let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let list = sessions.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["title"], "remember the word pineapple");
+    let session_id = list[0]["id"].as_str().unwrap().to_owned();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["chat", "--resume", &session_id])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"what word did I say?\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 2).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stdin.write_all(b"/exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let requests = mock._requests.lock().unwrap();
+    assert!(requests.len() >= 2);
+    let resumed = requests[1].to_string();
+    assert!(resumed.contains("remember the word pineapple"), "{resumed}");
+    assert!(resumed.contains("what word did I say?"), "{resumed}");
+    assert!(resumed.contains("noted"), "{resumed}");
+}
+
+#[tokio::test]
+async fn plan_profile_blocks_edits_and_agents_md_is_injected() {
+    test_key();
+    let mock = MockServer::start(first_file_write_script(2)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("AGENTS.md"),
+        "PROJECT-RULE-XYZ: never write outside src.\n",
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "--agent", "plan", "write hello.txt"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !dir.path().join("hello.txt").exists(),
+        "plan profile must not allow write_file"
+    );
+    let requests = mock._requests.lock().unwrap();
+    let first = requests[0].to_string();
+    assert!(first.contains("PROJECT-RULE-XYZ"), "{first}");
+    assert!(first.contains("plan mode"), "{first}");
+    let tool_result = requests[1].to_string();
+    assert!(
+        tool_result.contains("unknown tool"),
+        "{}",
+        &tool_result[..tool_result.len().min(400)]
+    );
+}
+
+#[tokio::test]
+async fn skill_tool_loads_skill_markdown() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            Reply::sse(sse_tool_calls(&[("sk1", "skill", json!({"id": "demo"}))]))
+        } else {
+            Reply::sse(sse_text("loaded"))
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode/skills/demo")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/skills/demo/SKILL.md"),
+        "SKILL-CONTENT-ABC: do the demo.\n",
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "use the demo skill"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = mock._requests.lock().unwrap();
+    assert!(requests.len() >= 2);
+    let second = requests[1].to_string();
+    assert!(second.contains("SKILL-CONTENT-ABC"), "{second}");
+}
+
+#[tokio::test]
+async fn project_permission_rules_deny_one_shell_command_and_allow_the_other() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        match *count {
+            1 => Reply::sse(sse_tool_calls(&[(
+                "c1",
+                "shell",
+                json!({"cmd": "echo blocked"}),
+            )])),
+            2 => Reply::sse(sse_tool_calls(&[(
+                "c2",
+                "shell",
+                json!({"cmd": "echo allowed"}),
+            )])),
+            _ => Reply::sse(sse_text("done")),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    let toml = format!(
+        "{}\n[policy]\nrules = [\"deny shell: echo blocked*\", \"allow shell: echo allowed*\"]\n",
+        project_toml(&mock.base_url, "gh")
+    );
+    std::fs::write(dir.path().join(".ocode/config.toml"), toml).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "run two commands"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = mock._requests.lock().unwrap();
+    let results = requests[2].to_string();
+    assert!(results.contains("policy denied"), "{results}");
+    assert!(results.contains("allowed"), "{results}");
+}
+
+#[tokio::test]
+async fn chat_undo_restores_the_working_tree_before_the_turn() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            Reply::sse(sse_tool_calls(&[(
+                "c1",
+                "write_file",
+                json!({"path": "note.txt", "content": "after"}),
+            )]))
+        } else {
+            Reply::sse(sse_text("edited"))
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "test"]);
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("note.txt"), "before").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-qm", "init"]);
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .arg("chat")
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"edit the note\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "after"
+    );
+    stdin.write_all(b"/undo\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stdin.write_all(b"/exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("restored the working tree"),
+        "stdout was: {stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "before"
+    );
+}
+
+#[tokio::test]
+async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
+    test_key();
+    let mock = MockServer::start(|_, _| Reply::sse(sse_text("noted"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .arg("chat")
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"remember the word pineapple\n")
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    wait_for_requests(&mock, 1).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    stdin.write_all(b"/exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["session", "list", "--json"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let session_id = sessions.as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let continuation = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "--session", &session_id, "what word did I say?"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        continuation.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&continuation.stderr)
+    );
+    {
+        let requests = mock._requests.lock().unwrap();
+        let resumed = requests[1].to_string();
+        assert!(resumed.contains("remember the word pineapple"), "{resumed}");
+        assert!(resumed.contains("what word did I say?"), "{resumed}");
+    }
+
+    let rename = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["session", "rename", &session_id, "pineapple talk"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        rename.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rename.stderr)
+    );
+    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["session", "list", "--json"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    let sessions: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(sessions.as_array().unwrap()[0]["title"], "pineapple talk");
+}
+
+#[tokio::test]
+async fn background_subagent_reports_back_into_the_conversation() {
+    test_key();
+    let mock = MockServer::start(|request, counts| {
+        let model = request["model"].as_str().unwrap_or("");
+        if model == "subagent-model" {
+            return Reply::sse(sse_text("did the side job"));
+        }
+        if model != "worker-model" {
+            return Reply::sse(sse_text("ok"));
+        }
+        let count = counts.entry("worker-model".to_owned()).or_insert(0);
+        *count += 1;
+        match *count {
+            1 => Reply::sse(sse_tool_calls(&[(
+                "c1",
+                "spawn_subagent",
+                json!({"goal": "do the side job", "background": true}),
+            )])),
+            2 => Reply::sse(sse_tool_calls(&[(
+                "c2",
+                "shell",
+                json!({"cmd": "sleep 1"}),
+            )])),
+            _ => Reply::sse(sse_text("notified")),
+        }
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "delegate the side job"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = mock._requests.lock().unwrap();
+    let notified = requests.iter().any(|request| {
+        request["model"] == "worker-model"
+            && request.to_string().contains("finished with outcome")
+            && request.to_string().contains("did the side job")
+    });
+    assert!(
+        notified,
+        "no worker request carried the subagent notification: {}",
+        requests.len()
+    );
 }

@@ -111,6 +111,46 @@ impl GitRepo {
         Ok(Some(sha.trim().to_string()))
     }
 
+    pub fn snapshot(&self) -> Result<Option<String>> {
+        let head = run_git(&self.root, ["rev-parse", "--verify", "HEAD"])?;
+        if !head.status.success() {
+            return Ok(None);
+        }
+        let index = std::env::temp_dir().join(format!(
+            "ocode-snapshot-{}-{}.index",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        for args in [
+            vec!["read-tree", "HEAD"],
+            vec!["add", "-A"],
+            vec!["write-tree"],
+        ] {
+            let output = git_command(&self.root)
+                .env("GIT_INDEX_FILE", &index)
+                .args(&args)
+                .output()?;
+            if !output.status.success() {
+                let _ = std::fs::remove_file(&index);
+                return Err(git_error(&output));
+            }
+            if args[0] == "write-tree" {
+                let _ = std::fs::remove_file(&index);
+                let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                return Ok(if sha.is_empty() { None } else { Some(sha) });
+            }
+        }
+        let _ = std::fs::remove_file(&index);
+        Ok(None)
+    }
+
+    pub fn restore_snapshot(&self, tree: &str) -> Result<()> {
+        run_git_checked(&self.root, ["checkout", tree, "--", "."]).map(|_| ())
+    }
+
     pub fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<String>> {
         let worktree = self.resolve_path(worktree);
         let range = format!("{base}...HEAD");
@@ -1235,6 +1275,39 @@ mod tests {
         assert!(
             matches!(error, OcodeError::Git(_)),
             "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn snapshot_and_restore_return_tracked_files_to_the_saved_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(dir.path().join("note.txt"), "before").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        let repo = GitRepo::open(dir.path()).unwrap();
+        let snapshot = repo.snapshot().unwrap().unwrap();
+        std::fs::write(dir.path().join("note.txt"), "after").unwrap();
+        std::fs::write(dir.path().join("extra.txt"), "new").unwrap();
+        repo.restore_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+            "before"
         );
     }
 }

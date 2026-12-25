@@ -1040,3 +1040,292 @@ async fn taste_tools_call_bridge() {
         .unwrap();
     assert!(result.is_error);
 }
+
+#[tokio::test]
+async fn read_returns_numbered_lines_and_directory_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("notes.txt"),
+        "one
+two
+three
+four\n",
+    )
+    .unwrap();
+    let ctx = default_context(dir.path());
+    let result = registry()
+        .execute(
+            &call(
+                "read",
+                serde_json::json!({"path": "notes.txt", "offset": 2, "limit": 2}),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("    2| two"), "{}", result.content);
+    assert!(
+        result.content.contains("    3| three"),
+        "{}",
+        result.content
+    );
+    assert!(
+        result.content.contains("4 lines total"),
+        "{}",
+        result.content
+    );
+    assert!(
+        !result.content.contains("    4| four"),
+        "{}",
+        result.content
+    );
+
+    let listing = registry()
+        .execute(&call("read", serde_json::json!({"path": "."})), &ctx)
+        .await
+        .unwrap();
+    assert!(listing.content.contains("notes.txt"), "{}", listing.content);
+}
+
+#[tokio::test]
+async fn edit_replaces_unique_string_and_rejects_ambiguous() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("code.txt"), "alpha alpha").unwrap();
+    let ctx = default_context(dir.path());
+    let ambiguous = registry()
+        .execute(
+            &call(
+                "edit",
+                serde_json::json!({"path": "code.txt", "oldString": "alpha", "newString": "beta"}),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(ambiguous.is_error);
+    assert!(
+        ambiguous.content.contains("2 times"),
+        "{}",
+        ambiguous.content
+    );
+
+    let missing = registry()
+        .execute(
+            &call(
+                "edit",
+                serde_json::json!({"path": "code.txt", "oldString": "gamma", "newString": "delta"}),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(missing.is_error);
+
+    let applied = registry()
+        .execute(&call("edit", serde_json::json!({"path": "code.txt", "oldString": "alpha alpha", "newString": "beta gamma"})), &ctx)
+        .await
+        .unwrap();
+    assert!(!applied.is_error, "{}", applied.content);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("code.txt")).unwrap(),
+        "beta gamma"
+    );
+
+    let all = registry()
+        .execute(&call("edit", serde_json::json!({"path": "code.txt", "oldString": "a", "newString": "A", "replaceAll": true})), &ctx)
+        .await
+        .unwrap();
+    assert!(!all.is_error, "{}", all.content);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("code.txt")).unwrap(),
+        "betA gAmmA"
+    );
+}
+
+#[tokio::test]
+async fn glob_and_grep_find_files_and_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("a.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "hello world\n").unwrap();
+    std::fs::write(dir.path().join("sub/c.rs"), "hello rust\n").unwrap();
+    let ctx = default_context(dir.path());
+
+    let globbed = registry()
+        .execute(
+            &call("glob", serde_json::json!({"pattern": "**/*.rs"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(globbed.content.contains("a.rs"), "{}", globbed.content);
+    assert!(globbed.content.contains("sub/c.rs"), "{}", globbed.content);
+    assert!(!globbed.content.contains("b.txt"), "{}", globbed.content);
+
+    let grepped = registry()
+        .execute(&call("grep", serde_json::json!({"pattern": "hello"})), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        grepped.content.contains("b.txt:1: hello world"),
+        "{}",
+        grepped.content
+    );
+    assert!(
+        grepped.content.contains("sub/c.rs:1: hello rust"),
+        "{}",
+        grepped.content
+    );
+}
+
+#[tokio::test]
+async fn shell_runs_foreground_and_background_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = default_context(dir.path());
+    let output = registry()
+        .execute(
+            &call("shell", serde_json::json!({"cmd": "echo shell-ok"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!output.is_error, "{}", output.content);
+    assert!(output.content.contains("shell-ok"), "{}", output.content);
+
+    let background = registry()
+        .execute(
+            &call(
+                "shell",
+                serde_json::json!({"cmd": "sleep 1; echo done", "background": true}),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!background.is_error, "{}", background.content);
+    assert!(
+        background.content.contains("started background"),
+        "{}",
+        background.content
+    );
+    assert!(
+        background.content.contains("log="),
+        "{}",
+        background.content
+    );
+}
+
+#[tokio::test]
+async fn approve_always_persists_a_path_rule_and_skips_the_next_prompt() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("note.txt");
+    std::fs::write(&target, "hello").unwrap();
+    let always = Arc::new(FakeApproval::new(ApprovalDecision::ApproveAlways));
+    let ctx = context(workspace.path(), test_config(), always.clone(), None);
+    let input = serde_json::json!({"path": target.display().to_string()});
+    let result = registry()
+        .execute(&call("read", input.clone()), &ctx)
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(always.requests().len(), 1);
+    let saved = std::fs::read_to_string(workspace.path().join(".ocode/permissions")).unwrap();
+    assert_eq!(saved.trim(), format!("allow read: {}", target.display()));
+    let again = registry()
+        .execute(&call("read", input), &ctx)
+        .await
+        .unwrap();
+    assert!(!again.is_error, "{}", again.content);
+    assert_eq!(always.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn permission_rule_denies_the_edit_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::create_dir_all(dir.path().join("protected")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/permissions"),
+        "deny edit: protected/*\n",
+    )
+    .unwrap();
+    let target = dir.path().join("protected/keep.txt");
+    std::fs::write(&target, "keep").unwrap();
+    let approve = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+    let ctx = context(dir.path(), test_config(), approve.clone(), None);
+    let result = registry()
+        .execute(
+            &call(
+                "edit",
+                serde_json::json!({
+                    "path": "protected/keep.txt",
+                    "oldString": "keep",
+                    "newString": "gone"
+                }),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert!(
+        result.content.contains("policy denied"),
+        "{}",
+        result.content
+    );
+    assert!(approve.requests().is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+}
+
+#[tokio::test]
+async fn permission_rule_asks_for_shell_and_denies_when_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let deny = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(dir.path().join(".ocode/permissions"), "ask shell: ls*\n").unwrap();
+    let ctx = context(dir.path(), test_config(), deny.clone(), None);
+    let result = registry()
+        .execute(&call("shell", serde_json::json!({"cmd": "ls"})), &ctx)
+        .await
+        .unwrap();
+    assert!(result.is_error);
+    assert!(
+        result.content.contains("approval denied"),
+        "{}",
+        result.content
+    );
+    let requests = deny.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].category, ApprovalCategory::PermissionRule);
+    assert_eq!(requests[0].tool, "shell");
+    assert_eq!(requests[0].subject, "ls");
+}
+
+#[tokio::test]
+async fn permission_rule_allow_runs_the_shell_command_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/permissions"),
+        "allow shell: git push *
+",
+    )
+    .unwrap();
+    let approve = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+    let ctx = context(dir.path(), test_config(), approve.clone(), None);
+    let result = registry()
+        .execute(
+            &call("shell", serde_json::json!({"cmd": "git push origin main"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(approve.requests().is_empty());
+    assert!(
+        !result.content.contains("approval denied"),
+        "{}",
+        result.content
+    );
+}

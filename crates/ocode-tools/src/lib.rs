@@ -55,6 +55,8 @@ pub struct ApprovalRequest {
     pub category: ApprovalCategory,
     pub description: String,
     pub command: Option<String>,
+    pub tool: String,
+    pub subject: String,
 }
 
 #[async_trait]
@@ -118,6 +120,17 @@ impl ToolRegistry {
 
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.tools.iter().map(|(spec, _)| spec.clone()).collect()
+    }
+
+    pub fn retain(&mut self, predicate: impl Fn(&str) -> bool) {
+        self.tools.retain(|(spec, _)| predicate(&spec.name));
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.tools
+            .iter()
+            .map(|(spec, _)| spec.name.clone())
+            .collect()
     }
 
     pub async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {

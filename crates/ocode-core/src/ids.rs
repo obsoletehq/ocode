@@ -51,7 +51,9 @@ string_id!(TaskId);
 string_id!(AgentId);
 string_id!(SessionId);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 #[serde(transparent)]
 pub struct EventSeq(pub u64);
 

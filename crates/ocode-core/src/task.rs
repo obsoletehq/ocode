@@ -35,12 +35,14 @@ pub enum ApprovalCategory {
     WebAccess,
     ComputerUse,
     WriteOutside,
+    PermissionRule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecision {
     Approve,
+    ApproveAlways,
     Deny,
     Timeout,
 }

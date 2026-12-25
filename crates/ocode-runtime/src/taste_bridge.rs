@@ -31,7 +31,14 @@ impl TasteBridge for StoreTasteBridge {
         }
         let rendered = nodes
             .iter()
-            .map(|node| format!("- [{}] {}: {}", node_name(node.node_type), node.label, node.payload))
+            .map(|node| {
+                format!(
+                    "- [{}] {}: {}",
+                    node_name(node.node_type),
+                    node.label,
+                    node.payload
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         Ok(rendered)

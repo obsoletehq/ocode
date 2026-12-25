@@ -89,6 +89,8 @@ impl Tool for UiActionTool {
                     category: ocode_core::ApprovalCategory::ComputerUse,
                     description: description.clone(),
                     command: None,
+                    tool: call.name.clone(),
+                    subject: format!("{action} {target}"),
                 })
                 .await;
             if let Some(failure) = approval_failure(call, decision, &description) {
@@ -250,9 +252,8 @@ mod macos {
         let name = CString::new(name).ok()?;
         // SAFETY: the C string is NUL-terminated and outlives the call; a null allocator uses
         // the default CoreFoundation allocator.
-        let value = unsafe {
-            CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8_ENCODING)
-        };
+        let value =
+            unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8_ENCODING) };
         CfGuard::new(value)
     }
 
@@ -340,7 +341,10 @@ mod macos {
             if !ok {
                 return None;
             }
-            let nul = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+            let nul = buffer
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(buffer.len());
             String::from_utf8(buffer[..nul].to_vec()).ok()
         }
     }
@@ -429,7 +433,10 @@ mod tests {
         let registry = registry();
         for (name, input) in [
             ("ui_tree", json!({})),
-            ("ui_action", json!({"action": "click", "target_or_coords": "1,2"})),
+            (
+                "ui_action",
+                json!({"action": "click", "target_or_coords": "1,2"}),
+            ),
             ("ui_screenshot", json!({})),
         ] {
             let result = registry.execute(&call(name, input), &ctx).await.unwrap();
@@ -483,8 +490,7 @@ mod tests {
             .unwrap();
         assert!(result.is_error);
         assert!(
-            result.content.contains("not implemented")
-                || result.content.contains("not available")
+            result.content.contains("not implemented") || result.content.contains("not available")
         );
         let requests = approval.requests();
         assert_eq!(requests.len(), 1);

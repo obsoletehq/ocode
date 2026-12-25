@@ -162,6 +162,7 @@ impl PrConfirmRouter {
 pub fn describe_decision(decision: ApprovalDecision) -> &'static str {
     match decision {
         ApprovalDecision::Approve => "approved",
+        ApprovalDecision::ApproveAlways => "approved always",
         ApprovalDecision::Deny => "denied",
         ApprovalDecision::Timeout => "timed out",
     }
@@ -177,6 +178,7 @@ pub fn category_code(category: ApprovalCategory) -> &'static str {
         ApprovalCategory::WebAccess => "web_access",
         ApprovalCategory::ComputerUse => "computer_use",
         ApprovalCategory::WriteOutside => "write_outside",
+        ApprovalCategory::PermissionRule => "permission_rule",
     }
 }
 

@@ -1296,6 +1296,7 @@ dependencies = [
  "ocode-config",
  "ocode-core",
  "ocode-git",
+ "ocode-policy",
  "ocode-protocol",
  "ocode-runtime",
  "ocode-taste",
@@ -1449,6 +1450,7 @@ dependencies = [
  "tokio",
  "toml",
  "url",
+ "uuid",
 ]
 
 [[package]]

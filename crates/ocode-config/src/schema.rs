@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use ocode_core::{PonytailMode, PolicyMode, Pricing, WorkflowMode, WriteMode};
+use ocode_core::{PolicyMode, PonytailMode, Pricing, WorkflowMode, WriteMode};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -234,6 +234,7 @@ pub struct PolicyConfig {
     pub ignore_deny_on_bypass: bool,
     pub allow_shell_network: bool,
     pub deny_commands: Vec<String>,
+    pub rules: Vec<String>,
 }
 
 impl Default for PolicyConfig {
@@ -251,6 +252,7 @@ impl Default for PolicyConfig {
                 "git push -f".into(),
                 "sudo".into(),
             ],
+            rules: Vec::new(),
         }
     }
 }
@@ -486,7 +488,11 @@ impl Default for ComputerUseConfig {
 }
 
 impl Config {
-    pub fn resolve_project_path(&self, configured: &str, project_root: &Path) -> std::path::PathBuf {
+    pub fn resolve_project_path(
+        &self,
+        configured: &str,
+        project_root: &Path,
+    ) -> std::path::PathBuf {
         crate::paths::resolve(configured, project_root)
     }
 }

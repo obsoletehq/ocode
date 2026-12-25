@@ -27,7 +27,10 @@ pub fn slots_for(
     max_cap: u32,
 ) -> u32 {
     let by_ram = available_ram_mb.saturating_sub(ram_reserve_mb) / 512;
-    let slots = (cpu_cores as u64).min(by_ram).max(1).min(u64::from(max_cap.max(1)));
+    let slots = (cpu_cores as u64)
+        .min(by_ram)
+        .max(1)
+        .min(u64::from(max_cap.max(1)));
     slots as u32
 }
 
@@ -79,7 +82,8 @@ mod tests {
         let third = tokio::time::timeout(std::time::Duration::from_millis(50), scheduler.acquire());
         assert!(third.await.is_err());
         drop(first);
-        let third = tokio::time::timeout(std::time::Duration::from_millis(200), scheduler.acquire());
+        let third =
+            tokio::time::timeout(std::time::Duration::from_millis(200), scheduler.acquire());
         assert!(third.await.is_ok());
         drop(second);
     }

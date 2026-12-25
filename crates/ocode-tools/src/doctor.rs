@@ -62,7 +62,9 @@ pub struct DoctorReport {
 pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
     let system = sysinfo::System::new_all().ok();
     let cpu_cores = system.as_ref().map_or(1, |s| s.cpus().len().max(1));
-    let total_ram_mb = system.as_ref().map_or(0, |s| s.total_memory() / (1024 * 1024));
+    let total_ram_mb = system
+        .as_ref()
+        .map_or(0, |s| s.total_memory() / (1024 * 1024));
     let available_ram_mb = system
         .as_ref()
         .map_or(0, |s| s.available_memory() / (1024 * 1024));
@@ -155,7 +157,10 @@ pub fn recommended_slots(
     max_cap: u32,
 ) -> u32 {
     let by_ram = available_ram_mb.saturating_sub(ram_reserve_mb) / 512;
-    let slots = (cpu_cores as u64).min(by_ram).max(1).min(u64::from(max_cap.max(1)));
+    let slots = (cpu_cores as u64)
+        .min(by_ram)
+        .max(1)
+        .min(u64::from(max_cap.max(1)));
     slots as u32
 }
 
@@ -175,7 +180,12 @@ pub fn render_text(report: &DoctorReport) -> String {
 
     out.push_str("\ntools:\n");
     for tool in &report.tools {
-        out.push_str(&format!("  {:<12} {:<12} {}\n", tool.category, tool.name, found_label(tool)));
+        out.push_str(&format!(
+            "  {:<12} {:<12} {}\n",
+            tool.category,
+            tool.name,
+            found_label(tool)
+        ));
     }
     out.push_str("\nlinkers:\n");
     for linker in &report.linkers {
@@ -186,13 +196,21 @@ pub fn render_text(report: &DoctorReport) -> String {
     out.push_str(&format!(
         "  global:  {} ({})\n",
         report.config.global_path,
-        if report.config.global_exists { "present" } else { "missing" }
+        if report.config.global_exists {
+            "present"
+        } else {
+            "missing"
+        }
     ));
     if let Some(project_path) = &report.config.project_path {
         out.push_str(&format!(
             "  project: {} ({})\n",
             project_path,
-            if report.config.project_exists { "present" } else { "missing" }
+            if report.config.project_exists {
+                "present"
+            } else {
+                "missing"
+            }
         ));
     }
     out.push_str(&format!("  data:    {}\n", report.config.app_data_dir));
@@ -208,7 +226,11 @@ pub fn render_text(report: &DoctorReport) -> String {
             provider.dialect,
             provider.base_url,
             provider.api_key_env,
-            if provider.api_key_present { "present" } else { "missing" }
+            if provider.api_key_present {
+                "present"
+            } else {
+                "missing"
+            }
         ));
     }
     out.push_str("\nroles:\n");

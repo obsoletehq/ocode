@@ -9,9 +9,9 @@ pub use paths::{
 };
 pub use schema::{
     Config, ConfigScope, CuBackend, Dialect, FetchExtractor, GithubConfig, MaxParallel,
-    MaxTokensField, OptimizationConfig, PolicyConfig, PromptsConfig, ProviderConfig,
-    RoleConfig, RuntimeConfig, SearchProvider, SubagentsConfig, TasteConfig, ToolsConfig,
-    WebConfig, WorkflowConfig,
+    MaxTokensField, OptimizationConfig, PolicyConfig, PromptsConfig, ProviderConfig, RoleConfig,
+    RuntimeConfig, SearchProvider, SubagentsConfig, TasteConfig, ToolsConfig, WebConfig,
+    WorkflowConfig,
 };
 
 use std::path::Path;
@@ -272,9 +272,8 @@ fn read_layer(path: &Path) -> Result<toml::Value> {
 
 fn merge_file(base: &mut toml::Value, path: &Path) -> Result<()> {
     let text = std::fs::read_to_string(path)?;
-    merge_str(base, &text).map_err(|error| {
-        OcodeError::Config(format!("{}: {error}", path.display()))
-    })
+    merge_str(base, &text)
+        .map_err(|error| OcodeError::Config(format!("{}: {error}", path.display())))
 }
 
 fn merge_str(base: &mut toml::Value, text: &str) -> Result<()> {
@@ -477,7 +476,12 @@ reasoning_field = "chain_of_thought"
     #[test]
     fn set_path_creates_nested_tables() {
         let mut root = toml::Value::Table(Default::default());
-        set_path(&mut root, "roles.worker.model", toml::Value::String("x".into())).unwrap();
+        set_path(
+            &mut root,
+            "roles.worker.model",
+            toml::Value::String("x".into()),
+        )
+        .unwrap();
         assert_eq!(
             lookup_path(&root, "roles.worker.model").and_then(|v| v.as_str()),
             Some("x")

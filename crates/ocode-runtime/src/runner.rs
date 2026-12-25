@@ -17,7 +17,7 @@ use ocode_git::{GitRepo, MergeOutcome, create_pr};
 use ocode_llm::LlmClient;
 use ocode_policy::PolicyEngine;
 use ocode_protocol::Event;
-use ocode_tools::{ApprovalBroker, TasteBridge, Tool, ToolContext, ToolRegistry, TodoStore};
+use ocode_tools::{ApprovalBroker, TasteBridge, TodoStore, Tool, ToolContext, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -36,6 +36,7 @@ pub struct StartTask {
     pub prompt: String,
     pub mode: Option<WorkflowMode>,
     pub cwd: Option<PathBuf>,
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,7 +112,9 @@ impl TaskManager {
         let task_id = request
             .task_id
             .unwrap_or_else(|| TaskId::new(format!("t-{}", short_uuid())));
-        let mode = request.mode.unwrap_or_else(|| self.config.default_workflow_mode());
+        let mode = request
+            .mode
+            .unwrap_or_else(|| self.config.default_workflow_mode());
         let prompt = request.prompt;
         let project_root = request.cwd.unwrap_or_else(|| self.project_root.clone());
         let cancel = CancellationToken::new();
@@ -127,11 +130,20 @@ impl TaskManager {
             Duration::from_millis(self.config.policy.approval_timeout_ms),
         ));
 
+        let profile =
+            crate::profiles::find(&project_root, request.agent.as_deref().unwrap_or("build"))
+                .unwrap_or_else(|| {
+                    crate::profiles::builtin()
+                        .into_iter()
+                        .next()
+                        .expect("build profile exists")
+                });
         let runner = Arc::new(TaskRunner {
             task_id: task_id.clone(),
             prompt,
             mode,
             project_root: project_root.clone(),
+            profile,
             config: self.config.clone(),
             sink: self.sink.clone(),
             llm: LlmClient::new(self.config.clone())?,
@@ -150,6 +162,7 @@ impl TaskManager {
             depth: 0,
             subagents: Mutex::new(HashMap::new()),
             next_agent: AtomicU64::new(0),
+            notifications: Arc::new(Mutex::new(Vec::new())),
         });
 
         let join = tokio::spawn(async move {
@@ -205,7 +218,10 @@ impl TaskManager {
                 out.push(TaskSummary {
                     id: id.clone(),
                     mode: task.mode,
-                    status: *task.status.lock().unwrap_or_else(|error| error.into_inner()),
+                    status: *task
+                        .status
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
                     worktree: task.worktree.lock().ok().and_then(|slot| slot.clone()),
                 });
             }
@@ -277,8 +293,10 @@ pub struct TaskRunner {
     pub budget_extension: Arc<Mutex<(u64, f64)>>,
     pub pr_confirms: Arc<PrConfirmRouter>,
     pub depth: u32,
+    pub profile: crate::profiles::AgentProfile,
     subagents: Mutex<HashMap<String, SubagentEntry>>,
     next_agent: AtomicU64,
+    notifications: Arc<Mutex<Vec<String>>>,
 }
 
 struct SubagentEntry {
@@ -410,7 +428,28 @@ impl TaskRunner {
                 runner: Arc::downgrade(self),
             }));
         }
+        crate::profiles::filter_registry(&mut registry, &self.profile);
         registry
+    }
+
+    async fn compose_system(&self, query: &str) -> String {
+        let mut system = prompts::MAIN.to_owned();
+        if let Some(instructions) = crate::profiles::project_instructions(&self.project_root) {
+            system.push_str("\n\nProject instructions (AGENTS.md):\n");
+            system.push_str(&instructions);
+        }
+        if !self.profile.prompt.is_empty() {
+            system.push_str("\n\nAgent profile (");
+            system.push_str(&self.profile.name);
+            system.push_str("):\n");
+            system.push_str(&self.profile.prompt);
+        }
+        let taste = self.taste_slice(query).await;
+        if !taste.is_empty() {
+            system.push_str("\n\nRelevant project taste:\n");
+            system.push_str(&taste);
+        }
+        system
     }
 
     async fn taste_slice(&self, query: &str) -> String {
@@ -425,12 +464,7 @@ impl TaskRunner {
 
     async fn run_direct(self: &Arc<Self>) -> Result<(TaskStatus, String)> {
         let workspace_root = self.project_root.clone();
-        let mut system = prompts::MAIN.to_owned();
-        let taste = self.taste_slice(&self.prompt).await;
-        if !taste.is_empty() {
-            system.push_str("\n\nRelevant project taste:\n");
-            system.push_str(&taste);
-        }
+        let system = self.compose_system(&self.prompt).await;
         let registry = self.build_registry(0);
         let ctx = self.tool_context(&workspace_root);
         let role = self.worker_role();
@@ -459,7 +493,7 @@ impl TaskRunner {
         emit_deltas: bool,
     ) -> Result<(TaskStatus, String)> {
         let context_window = self.context_window(&role);
-        let inbox = Mutex::new(Vec::new());
+        let inbox = self.notifications.clone();
         let mut outcome = run_agent_loop(AgentLoopParams {
             task_id: self.task_id.clone(),
             role: role.clone(),
@@ -474,14 +508,15 @@ impl TaskRunner {
             cancel: &self.cancel,
             max_steps,
             context_window,
-            inbox: &inbox,
+            inbox: inbox.as_ref(),
             emit_deltas,
+            interactive: false,
         })
         .await?;
 
         loop {
             match outcome.stop {
-                AgentStop::Completed => {
+                AgentStop::Completed | AgentStop::AwaitingInput => {
                     return Ok((TaskStatus::Completed, outcome.summary));
                 }
                 AgentStop::MaxSteps => {
@@ -525,8 +560,9 @@ impl TaskRunner {
                         cancel: &self.cancel,
                         max_steps,
                         context_window,
-                        inbox: &inbox,
+                        inbox: inbox.as_ref(),
                         emit_deltas,
+                        interactive: false,
                     })
                     .await?;
                 }
@@ -561,12 +597,7 @@ impl TaskRunner {
 
         let workspace_root = worktree_dir.clone();
         let base_ref = self.resolve_base_ref(&base_branch);
-        let mut system = prompts::MAIN.to_owned();
-        let taste = self.taste_slice(&self.prompt).await;
-        if !taste.is_empty() {
-            system.push_str("\n\nRelevant project taste:\n");
-            system.push_str(&taste);
-        }
+        let system = self.compose_system(&self.prompt).await;
         let registry = self.build_registry(0);
         let ctx = self.tool_context(&workspace_root);
         let role = self.worker_role();
@@ -669,16 +700,18 @@ impl TaskRunner {
             if fix_status != TaskStatus::Completed {
                 return Ok((fix_status, "worker did not finish the fix round".to_owned()));
             }
-            repo.commit_all(&workspace_root, &format!("ocode: {} review fixes", self.task_id))?;
+            repo.commit_all(
+                &workspace_root,
+                &format!("ocode: {} review fixes", self.task_id),
+            )?;
             if review_branch == integration_branch {
                 let branches = vec![branch.clone()];
                 let _ = repo.merge_branches(&integration_branch, &branches, &base_ref);
             }
         }
 
-        let summary = format!(
-            "Branch {review_branch} is ready. {rounds} review round(s).\n{summary}"
-        );
+        let summary =
+            format!("Branch {review_branch} is ready. {rounds} review round(s).\n{summary}");
         self.sink.emit(Event::PrReady {
             task_id: self.task_id.clone(),
             summary: summary.clone(),
@@ -795,8 +828,10 @@ impl TaskRunner {
         let mut repo: Option<GitRepo> = None;
         if isolated_worktree {
             if let Ok(git) = GitRepo::open(&self.project_root) {
-                let sub_branch =
-                    format!("{}{}/{}", self.config.runtime.branch_prefix, self.task_id, id);
+                let sub_branch = format!(
+                    "{}{}/{}",
+                    self.config.runtime.branch_prefix, self.task_id, id
+                );
                 let path = self
                     .project_root
                     .join(&self.config.runtime.worktree_dir)
@@ -846,6 +881,7 @@ impl TaskRunner {
             context_window,
             inbox: &inbox,
             emit_deltas: false,
+            interactive: false,
         })
         .await;
 
@@ -863,7 +899,7 @@ impl TaskRunner {
         match outcome {
             Ok(outcome) => {
                 let outcome_label = match outcome.stop {
-                    AgentStop::Completed => "done",
+                    AgentStop::Completed | AgentStop::AwaitingInput => "done",
                     AgentStop::MaxSteps => "blocked",
                     AgentStop::PausedBudget => "blocked",
                     AgentStop::Cancelled => "cancelled",
@@ -892,6 +928,7 @@ impl TaskRunner {
         scope_paths: Option<Vec<String>>,
         role: Option<String>,
         isolated_worktree: bool,
+        background: bool,
     ) -> Result<AgentId> {
         let seq = self.next_agent.fetch_add(1, Ordering::SeqCst) + 1;
         let id = AgentId::new(format!("{}-a{}", self.task_id, seq));
@@ -902,6 +939,7 @@ impl TaskRunner {
         let branch = Arc::new(Mutex::new(None));
         let runner = self.clone();
         let agent_id = id.clone();
+        let note_id = id.to_string();
         let join = tokio::spawn({
             let cancel = cancel.clone();
             let inbox = inbox.clone();
@@ -923,7 +961,19 @@ impl TaskRunner {
                     )
                     .await;
                 if let Ok(mut slot) = result.lock() {
-                    *slot = Some(report);
+                    *slot = Some(report.clone());
+                }
+                if background && let Ok(mut pending) = runner.notifications.lock() {
+                    pending.push(format!(
+                        "subagent {note_id} finished with outcome {}: {}{}",
+                        report.outcome,
+                        report.summary,
+                        if report.files_changed.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (files changed: {})", report.files_changed.join(", "))
+                        }
+                    ));
                 }
             }
         });
@@ -980,7 +1030,10 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn first_line(text: &str) -> String {
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("task");
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("task");
     let trimmed = line.trim();
     if trimmed.chars().count() > 60 {
         trimmed.chars().take(60).collect()
@@ -1052,14 +1105,15 @@ impl Tool for SpawnSubagentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "spawn_subagent".into(),
-            description: "Delegate a concrete, self-contained task to a subagent.".into(),
+            description: "Delegate a concrete, self-contained task to a subagent. Set background to true to keep working immediately; a message arrives in the conversation when the subagent finishes.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "goal": {"type": "string"},
                     "scope_paths": {"type": "array", "items": {"type": "string"}},
                     "role": {"type": "string"},
-                    "isolated_worktree": {"type": "boolean"}
+                    "isolated_worktree": {"type": "boolean"},
+                    "background": {"type": "boolean"}
                 },
                 "required": ["goal"]
             }),
@@ -1068,7 +1122,10 @@ impl Tool for SpawnSubagentTool {
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(ToolResult::error(call.id.clone(), "task is no longer active"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "task is no longer active",
+            ));
         };
         if self.depth >= runner.config.subagents.max_depth {
             return Ok(ToolResult::error(
@@ -1077,7 +1134,10 @@ impl Tool for SpawnSubagentTool {
             ));
         }
         let Some(goal) = call.input.get("goal").and_then(|value| value.as_str()) else {
-            return Ok(ToolResult::error(call.id.clone(), "missing required argument goal"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "missing required argument goal",
+            ));
         };
         let scope_paths = call
             .input
@@ -1099,7 +1159,12 @@ impl Tool for SpawnSubagentTool {
             .get("isolated_worktree")
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        match runner.spawn_subagent(goal.to_owned(), scope_paths, role, isolated) {
+        let background = call
+            .input
+            .get("background")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        match runner.spawn_subagent(goal.to_owned(), scope_paths, role, isolated, background) {
             Ok(id) => Ok(ToolResult::ok(
                 call.id.clone(),
                 serde_json::json!({"agent_id": id}).to_string(),
@@ -1132,7 +1197,10 @@ impl Tool for MessageSubagentTool {
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(ToolResult::error(call.id.clone(), "task is no longer active"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "task is no longer active",
+            ));
         };
         let (Some(agent_id), Some(message)) = (
             call.input.get("agent_id").and_then(|value| value.as_str()),
@@ -1184,7 +1252,10 @@ impl Tool for ListSubagentsTool {
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(ToolResult::error(call.id.clone(), "task is no longer active"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "task is no longer active",
+            ));
         };
         let mut entries = Vec::new();
         if let Ok(subagents) = runner.subagents.lock() {
@@ -1225,7 +1296,10 @@ impl Tool for WaitSubagentsTool {
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(ToolResult::error(call.id.clone(), "task is no longer active"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "task is no longer active",
+            ));
         };
         let requested: Option<Vec<String>> = call
             .input
@@ -1290,7 +1364,10 @@ impl Tool for CancelSubagentTool {
 
     async fn execute(&self, call: &ToolCall, _ctx: &ToolContext) -> Result<ToolResult> {
         let Some(runner) = self.runner.upgrade() else {
-            return Ok(ToolResult::error(call.id.clone(), "task is no longer active"));
+            return Ok(ToolResult::error(
+                call.id.clone(),
+                "task is no longer active",
+            ));
         };
         let Some(agent_id) = call.input.get("agent_id").and_then(|value| value.as_str()) else {
             return Ok(ToolResult::error(

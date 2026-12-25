@@ -5,14 +5,23 @@ use std::sync::{Arc, Mutex};
 use clap::{Parser, Subcommand};
 use ocode_config::Config;
 use ocode_core::{PrDecision, SessionId, TaskId, TaskStatus, WorkflowMode};
-use ocode_protocol::{Command as ProtocolCommand, Event, PROTOCOL_VERSION, ServerMessage, SessionLog, decode_line, encode_line};
-use ocode_runtime::{EventSink, SessionsDb, StartTask, TaskManager};
+use ocode_protocol::{
+    Command as ProtocolCommand, Event, PROTOCOL_VERSION, ServerMessage, SessionLog, decode_line,
+    encode_line,
+};
+use ocode_runtime::{
+    ChatSession, ChatStore, ChatSummary, EventSink, SessionsDb, StartTask, TaskManager,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Debug, Parser)]
 #[command(name = "ocode", version, about = "Headless coding agent harness")]
 struct Cli {
-    #[arg(long, global = true, help = "Project root (defaults to the current directory)")]
+    #[arg(
+        long,
+        global = true,
+        help = "Project root (defaults to the current directory)"
+    )]
     project: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -34,9 +43,36 @@ enum Command {
         workflow: Option<WorkflowMode>,
         #[arg(long, help = "Approve the PR without prompting")]
         yes: bool,
+        #[arg(
+            long,
+            help = "Agent profile: build, plan, general, explore, or a custom name"
+        )]
+        agent: Option<String>,
+        #[arg(long, help = "Continue a saved chat session by id or id prefix")]
+        session: Option<String>,
+        #[arg(
+            long = "continue",
+            help = "Continue the most recent chat session, or start one"
+        )]
+        continue_session: bool,
     },
     #[command(about = "Talk to the agent in one conversation that keeps context")]
-    Chat,
+    Chat {
+        #[arg(long, help = "Resume a saved chat session by id or id prefix")]
+        resume: Option<String>,
+        #[arg(long, help = "Open a specific chat session by id or id prefix")]
+        session: Option<String>,
+        #[arg(
+            long,
+            help = "Agent profile: build, plan, general, explore, or a custom name"
+        )]
+        agent: Option<String>,
+    },
+    #[command(about = "List, inspect, export, import, or delete chat sessions")]
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
     #[command(about = "Serve the NDJSON protocol on stdin/stdout")]
     Serve,
     #[command(about = "Show the task journal")]
@@ -54,6 +90,29 @@ enum Command {
         #[command(subcommand)]
         action: TasteAction,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionAction {
+    #[command(about = "List saved chat sessions")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Print a saved transcript")]
+    Show { id: String },
+    #[command(about = "Delete a saved chat session")]
+    Delete { id: String },
+    #[command(about = "Rename a saved chat session")]
+    Rename { id: String, title: String },
+    #[command(about = "Export a session as JSON")]
+    Export {
+        id: String,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    #[command(about = "Import a session from a JSON export")]
+    Import { file: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -134,19 +193,72 @@ impl EventSink for ChatPrintSink {
     }
 }
 
-struct InteractiveApproval;
+enum ApprovalChoice {
+    Once,
+    Always,
+    Deny,
+    RejectRest,
+}
+
+struct InteractiveApproval {
+    reject_rest: std::sync::atomic::AtomicBool,
+}
+
+impl InteractiveApproval {
+    fn new() -> Self {
+        Self {
+            reject_rest: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn clear_rejections(&self) {
+        self.reject_rest
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn prompt_approval(description: &str, rule_preview: &str) -> ApprovalChoice {
+    println!("\n{description}");
+    print!("Allow? [y] once, [a] always ({rule_preview}), [n] no, [r] reject remaining: ");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line).is_err() {
+        return ApprovalChoice::Deny;
+    }
+    match line.trim().chars().next() {
+        Some('y' | 'Y') => ApprovalChoice::Once,
+        Some('a' | 'A') => ApprovalChoice::Always,
+        Some('r' | 'R') => ApprovalChoice::RejectRest,
+        _ => ApprovalChoice::Deny,
+    }
+}
 
 #[async_trait::async_trait]
 impl ocode_tools::ApprovalBroker for InteractiveApproval {
     async fn request(&self, request: ocode_tools::ApprovalRequest) -> ocode_core::ApprovalDecision {
-        let label = format!("Allow this action? {} [y/N] ", request.description);
-        let approved = tokio::task::spawn_blocking(move || prompt_yes_no(&label))
+        use ocode_core::ApprovalDecision;
+        if self.reject_rest.load(std::sync::atomic::Ordering::Relaxed) {
+            return ApprovalDecision::Deny;
+        }
+        let rule_preview = ocode_policy::always_rule(&request.tool, &request.subject).render();
+        let description = request.description.clone();
+        let preview = rule_preview.clone();
+        let choice = tokio::task::spawn_blocking(move || prompt_approval(&description, &preview))
             .await
-            .unwrap_or(false);
-        if approved {
-            ocode_core::ApprovalDecision::Approve
-        } else {
-            ocode_core::ApprovalDecision::Deny
+            .unwrap_or(ApprovalChoice::Deny);
+        match choice {
+            ApprovalChoice::Once => ApprovalDecision::Approve,
+            ApprovalChoice::Always => {
+                println!("(saved rule: {rule_preview})");
+                ApprovalDecision::ApproveAlways
+            }
+            ApprovalChoice::Deny => ApprovalDecision::Deny,
+            ApprovalChoice::RejectRest => {
+                self.reject_rest
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("(rejecting the remaining approvals in this turn)");
+                ApprovalDecision::Deny
+            }
         }
     }
 }
@@ -158,7 +270,10 @@ fn main() -> ExitCode {
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("ocode: failed to start runtime: {error}");
@@ -182,11 +297,23 @@ async fn run_cli(command: Command, project_root: PathBuf) -> ocode_core::Result<
             prompt,
             workflow,
             yes,
+            agent,
+            session,
+            continue_session,
         } => {
             let prompt = prompt.join(" ");
-            run_task(prompt, workflow, yes, project_root).await
+            if session.is_some() || continue_session {
+                return run_in_session(prompt, project_root, agent, session, continue_session)
+                    .await;
+            }
+            run_task(prompt, workflow, yes, project_root, agent).await
         }
-        Command::Chat => chat(project_root).await,
+        Command::Chat {
+            resume,
+            session,
+            agent,
+        } => chat(project_root, resume, session, agent).await,
+        Command::Session { action } => session_command(action, &project_root),
         Command::Serve => serve(project_root).await,
         Command::Status { json } => status(json, &project_root),
         Command::Cleanup { dry_run } => cleanup(dry_run, &project_root),
@@ -208,11 +335,46 @@ fn run_doctor(json: bool, project_root: &std::path::Path) -> ocode_core::Result<
     Ok(())
 }
 
+async fn run_in_session(
+    prompt: String,
+    project_root: PathBuf,
+    agent: Option<String>,
+    session: Option<String>,
+    continue_session: bool,
+) -> ocode_core::Result<()> {
+    let config = Arc::new(Config::load(Some(&project_root))?);
+    let store = Arc::new(open_chat_store(&config, &project_root)?);
+    let sink: Arc<dyn EventSink> = Arc::new(ChatPrintSink::new());
+    let approval: Arc<dyn ocode_tools::ApprovalBroker> = Arc::new(InteractiveApproval::new());
+    let resume = match session {
+        Some(id) => Some(id),
+        None if continue_session => store.list()?.into_iter().next().map(|summary| summary.id),
+        None => None,
+    };
+    let mut chat_session = ChatSession::open_with_agent(
+        config,
+        project_root,
+        approval,
+        sink,
+        store,
+        resume.as_deref(),
+        agent.as_deref(),
+    )?;
+    let stop = chat_session.send(&prompt).await?;
+    println!();
+    if stop == ocode_runtime::agent::AgentStop::PausedBudget {
+        println!("(budget exceeded: use a new turn or raise [budgets] in config)");
+    }
+    println!("(session {})", chat_session.session_id());
+    Ok(())
+}
+
 async fn run_task(
     prompt: String,
     workflow: Option<WorkflowMode>,
     yes: bool,
     project_root: PathBuf,
+    agent: Option<String>,
 ) -> ocode_core::Result<()> {
     let config = Arc::new(Config::load(Some(&project_root))?);
     let mode = workflow.unwrap_or_else(|| config.default_workflow_mode());
@@ -224,6 +386,7 @@ async fn run_task(
         prompt,
         mode: Some(mode),
         cwd: Some(project_root),
+        agent,
     })?;
 
     let mut streamed = String::new();
@@ -379,12 +542,32 @@ fn prompt_yes_no(label: &str) -> bool {
     matches!(line.trim().chars().next(), Some('y' | 'Y'))
 }
 
-async fn chat(project_root: PathBuf) -> ocode_core::Result<()> {
+async fn chat(
+    project_root: PathBuf,
+    resume: Option<String>,
+    session_flag: Option<String>,
+    agent: Option<String>,
+) -> ocode_core::Result<()> {
     let config = Arc::new(Config::load(Some(&project_root))?);
+    let store = Arc::new(open_chat_store(&config, &project_root)?);
     let sink: Arc<dyn EventSink> = Arc::new(ChatPrintSink::new());
-    let approval: Arc<dyn ocode_tools::ApprovalBroker> = Arc::new(InteractiveApproval);
-    let mut session = ocode_runtime::ChatSession::new(config, project_root, approval, sink)?;
-    println!("ocode chat. Type a message, /clear to reset context, /exit to quit.");
+    let approval_impl = Arc::new(InteractiveApproval::new());
+    let approval: Arc<dyn ocode_tools::ApprovalBroker> = approval_impl.clone();
+    let resume_id = resume.or(session_flag);
+    let repo = ocode_git::GitRepo::open(&project_root).ok();
+    let mut undo_stack: Vec<String> = Vec::new();
+    let mut redo_stack: Vec<String> = Vec::new();
+    let mut last_listing: Vec<ChatSummary> = Vec::new();
+    let mut session = ChatSession::open_with_agent(
+        config.clone(),
+        project_root.clone(),
+        approval.clone(),
+        sink.clone(),
+        store.clone(),
+        resume_id.as_deref(),
+        agent.as_deref(),
+    )?;
+    print_chat_banner(&session);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("> ");
@@ -396,19 +579,281 @@ async fn chat(project_root: PathBuf) -> ocode_core::Result<()> {
         if input.is_empty() {
             continue;
         }
-        match input {
-            "/exit" | "/quit" => break,
-            "/clear" => {
-                session.clear();
+        if input.starts_with('/') {
+            if input == "/exit" || input == "/quit" {
+                break;
+            }
+            if input == "/help" {
+                print_chat_help();
+                continue;
+            }
+            if input == "/clear" {
+                session.clear()?;
                 println!("(context cleared)");
                 continue;
             }
-            _ => {}
+            if input == "/undo" || input == "/redo" {
+                let undo = input == "/undo";
+                let Some(repo) = repo.as_ref() else {
+                    println!("(not a git repository: nothing to restore)");
+                    continue;
+                };
+                let (from, to) = if undo {
+                    (&mut undo_stack, &mut redo_stack)
+                } else {
+                    (&mut redo_stack, &mut undo_stack)
+                };
+                match from.pop() {
+                    Some(target) => {
+                        if let Ok(Some(current)) = repo.snapshot() {
+                            to.push(current);
+                        }
+                        match repo.restore_snapshot(&target) {
+                            Ok(()) => println!(
+                                "(restored the working tree; files created after that point stay)"
+                            ),
+                            Err(error) => println!("(restore failed: {error})"),
+                        }
+                    }
+                    None => println!("(nothing to {})", if undo { "undo" } else { "redo" }),
+                }
+                continue;
+            }
+            if input == "/new" {
+                session = ChatSession::open_with_agent(
+                    config.clone(),
+                    project_root.clone(),
+                    approval.clone(),
+                    sink.clone(),
+                    store.clone(),
+                    None,
+                    agent.as_deref(),
+                )?;
+                print_chat_banner(&session);
+                continue;
+            }
+            if input == "/sessions" {
+                let list = store.list()?;
+                last_listing = list.clone();
+                print_session_list(&list);
+                continue;
+            }
+            if let Some(rest) = input.strip_prefix("/resume ") {
+                match resolve_session(&store, &last_listing, rest.trim()) {
+                    Ok(target) => {
+                        session = ChatSession::open_with_agent(
+                            config.clone(),
+                            project_root.clone(),
+                            approval.clone(),
+                            sink.clone(),
+                            store.clone(),
+                            Some(&target),
+                            agent.as_deref(),
+                        )?;
+                        print_chat_banner(&session);
+                    }
+                    Err(error) => println!("({error})"),
+                }
+                continue;
+            }
+            if let Some(rest) = input.strip_prefix("/rename ") {
+                session.rename(rest)?;
+                println!("(renamed to {})", session.title());
+                continue;
+            }
+            if let Some(rest) = input.strip_prefix("/delete ") {
+                match resolve_session(&store, &last_listing, rest.trim()) {
+                    Ok(target) => {
+                        store.delete(&target)?;
+                        println!("(deleted {target})");
+                        if target == session.session_id() {
+                            session = ChatSession::open_with_agent(
+                                config.clone(),
+                                project_root.clone(),
+                                approval.clone(),
+                                sink.clone(),
+                                store.clone(),
+                                None,
+                                agent.as_deref(),
+                            )?;
+                            print_chat_banner(&session);
+                        }
+                    }
+                    Err(error) => println!("({error})"),
+                }
+                continue;
+            }
+            println!("(unknown command {input}; try /help)");
+            continue;
+        }
+        if let Some(repo) = repo.as_ref() {
+            if let Ok(Some(snapshot)) = repo.snapshot() {
+                undo_stack.push(snapshot);
+                redo_stack.clear();
+            }
         }
         let stop = session.send(input).await?;
+        approval_impl.clear_rejections();
         println!();
         if stop == ocode_runtime::agent::AgentStop::PausedBudget {
             println!("(budget exceeded: use /clear or raise [budgets] in config)");
+        }
+    }
+    Ok(())
+}
+
+fn open_chat_store(
+    config: &Config,
+    project_root: &std::path::Path,
+) -> ocode_core::Result<ChatStore> {
+    let db_path = ocode_config::sessions_db_path(&config.runtime.sessions_db, project_root);
+    ChatStore::open(&db_path)
+}
+
+fn print_chat_banner(session: &ChatSession) {
+    println!(
+        "ocode chat | session {} | {}",
+        session.session_id(),
+        session.title()
+    );
+    println!(
+        "/new  /sessions  /resume <id|#>  /rename <title>  /delete <id|#>  /clear  /undo  /redo  /help  /exit"
+    );
+}
+
+fn print_chat_help() {
+    println!("commands:");
+    println!("  /new                 start a new chat session");
+    println!("  /sessions            list saved sessions");
+    println!("  /resume <id|#>       switch to a saved session");
+    println!("  /rename <title>      rename the current session");
+    println!("  /delete <id|#>       delete a saved session");
+    println!("  /clear               clear the current transcript");
+    println!("  /undo                restore the working tree to before the last turn");
+    println!("  /redo                re-apply the tree restored by /undo");
+    println!("  /exit                leave chat");
+}
+
+fn print_session_list(list: &[ChatSummary]) {
+    if list.is_empty() {
+        println!("no saved sessions");
+        return;
+    }
+    for (index, summary) in list.iter().enumerate() {
+        println!(
+            "{:>2}. {}  {}  ({} msgs, {})",
+            index + 1,
+            summary.id,
+            summary.title,
+            summary.message_count,
+            format_age(summary.updated_at)
+        );
+    }
+}
+
+fn resolve_session(
+    store: &ChatStore,
+    listing: &[ChatSummary],
+    raw: &str,
+) -> ocode_core::Result<String> {
+    if raw.is_empty() {
+        return Err(ocode_core::OcodeError::Invalid(
+            "session id required".into(),
+        ));
+    }
+    if let Ok(index) = raw.parse::<usize>() {
+        if let Some(summary) = listing.get(index.saturating_sub(1)) {
+            return Ok(summary.id.clone());
+        }
+    }
+    if store.load(raw).is_ok() {
+        return Ok(raw.to_owned());
+    }
+    let matches: Vec<String> = store
+        .list()?
+        .into_iter()
+        .filter(|summary| summary.id.starts_with(raw))
+        .map(|summary| summary.id)
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => Err(ocode_core::OcodeError::NotFound(format!(
+            "chat session {raw:?}"
+        ))),
+        _ => Err(ocode_core::OcodeError::Invalid(format!(
+            "session prefix {raw:?} is ambiguous"
+        ))),
+    }
+}
+
+fn format_age(updated_at_ms: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0);
+    let seconds = ((now - updated_at_ms).max(0) / 1000) as u64;
+    if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
+fn session_command(
+    action: SessionAction,
+    project_root: &std::path::Path,
+) -> ocode_core::Result<()> {
+    let config = Config::load(Some(project_root))?;
+    let store = open_chat_store(&config, project_root)?;
+    match action {
+        SessionAction::List { json } => {
+            let list = store.list()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_owned())
+                );
+            } else {
+                print_session_list(&list);
+            }
+        }
+        SessionAction::Show { id } => {
+            let transcript = store.load(&id)?;
+            println!("session {} | {}", transcript.id, transcript.title);
+            for message in &transcript.messages {
+                let text = message.text();
+                if text.trim().is_empty() {
+                    continue;
+                }
+                println!("[{:?}] {}", message.role, text);
+            }
+        }
+        SessionAction::Delete { id } => {
+            store.delete(&id)?;
+            println!("deleted {id}");
+        }
+        SessionAction::Rename { id, title } => {
+            store.rename(&id, &title)?;
+            println!("renamed {id} to {title}");
+        }
+        SessionAction::Export { id, output } => {
+            let json = store.export_json(&id)?;
+            match output {
+                Some(path) => {
+                    std::fs::write(&path, json)?;
+                    println!("exported {id} to {}", path.display());
+                }
+                None => println!("{json}"),
+            }
+        }
+        SessionAction::Import { file } => {
+            let json = std::fs::read_to_string(&file)?;
+            let id = store.import_json(&json)?;
+            println!("imported {id}");
         }
     }
     Ok(())
@@ -468,6 +913,7 @@ async fn serve(project_root: PathBuf) -> ocode_core::Result<()> {
                     prompt,
                     mode,
                     cwd: cwd.map(PathBuf::from),
+                    agent: None,
                 };
                 if let Err(error) = manager.start(request) {
                     sink.emit(Event::Error {
@@ -490,10 +936,7 @@ async fn serve(project_root: PathBuf) -> ocode_core::Result<()> {
             } => {
                 manager.resolve_approval(&request_id, decision);
             }
-            ProtocolCommand::PrConfirm {
-                task_id,
-                decision,
-            } => {
+            ProtocolCommand::PrConfirm { task_id, decision } => {
                 manager.confirm_pr(&task_id, decision);
             }
             ProtocolCommand::SessionResume {
