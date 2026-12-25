@@ -96,6 +96,10 @@ Resolution order: explicit instruction in the current turn, then project, then g
 
 `ocode serve` speaks newline-delimited JSON over stdin/stdout, version `1`: requests in, `Event` messages out, each carry a monotonically increasing sequence number for replay and delta coalescing.
 
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. It covers the workspace layout, how to add a tool or an LLM provider, the test bar, and commit conventions.
+
 ## License
 
 GNU General Public License v3.0, version 3 only (`GPL-3.0-only`). The full text is in [LICENSE](LICENSE).
