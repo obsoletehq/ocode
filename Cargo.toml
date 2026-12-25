@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+ocode-core = { path = "crates/ocode-core" }
+ocode-config = { path = "crates/ocode-config" }
+ocode-policy = { path = "crates/ocode-policy" }
+ocode-taste = { path = "crates/ocode-taste" }
+ocode-llm = { path = "crates/ocode-llm" }
+ocode-exec = { path = "crates/ocode-exec" }
+ocode-tools = { path = "crates/ocode-tools" }
+ocode-git = { path = "crates/ocode-git" }
+ocode-protocol = { path = "crates/ocode-protocol" }
+ocode-runtime = { path = "crates/ocode-runtime" }
+ocode-cli = { path = "crates/ocode-cli" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "fs", "signal", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
+async-trait = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "charset", "http2"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+blake3 = "1"
+uuid = { version = "1", features = ["v7"] }
+sysinfo = "0.40"
+ignore = "0.4"
+regex = "1"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+bytes = "1"
+legible = "0.5"
+dom_smoothie = "0.20"
+html-to-markdown-rs = "4"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 1

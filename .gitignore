@@ -1,0 +1,6 @@
+/target
+.ocode/local.db
+.ocode/local.db-*
+.ocode/worktrees/
+.ocode/sessions/
+.DS_Store
