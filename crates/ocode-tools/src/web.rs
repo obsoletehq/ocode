@@ -364,18 +364,20 @@ impl WebClient {
             .map(|value| value.to_ascii_lowercase())
             .unwrap_or_default();
         let final_url = response.url().to_string();
-        let limit = max_bytes
-            .unwrap_or(self.config.fetch_max_bytes)
-            .min(self.config.fetch_max_bytes);
-        let (body, truncated) = read_body_capped(response, limit).await?;
+        let (body, mut truncated) = read_body_capped(response, self.config.fetch_max_bytes).await?;
         let text = String::from_utf8_lossy(&body);
         let html = is_html_content(&content_type, &text);
-        let (title, markdown) = extract_page(
+        let (title, mut markdown) = extract_page(
             &text,
             &content_type,
             &final_url,
             self.config.fetch_extractor,
         )?;
+        if let Some(limit) = max_bytes {
+            let (capped, cut) = cap_text(&markdown, limit);
+            markdown = capped;
+            truncated |= cut;
+        }
         Ok(FetchedPage {
             url: final_url,
             title,
@@ -2013,6 +2015,24 @@ mod tests {
         assert!(!second.is_error, "{}", second.content);
         assert_eq!(first.content, second.content);
         assert_eq!(approval.requests().len(), 1);
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn output_limit_truncates_markdown_not_the_html_input() {
+        let html = format!(
+            "<html><head><title>Weather</title><style>body {{{} }}</style></head><body><article><p>Sunny 20C with a light breeze all afternoon</p></article></body></html>",
+            " margin: 0; padding: 0; background: #000;".repeat(40)
+        );
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html)]).await;
+        let client = WebClient::new(local_config(&base).web);
+        let page = client
+            .fetch(&format!("{base}/page"), Some(120))
+            .await
+            .unwrap();
+        assert!(page.markdown.contains("Sunny 20C"), "{}", page.markdown);
+        assert!(!page.markdown.contains("background"), "{}", page.markdown);
+        assert!(page.markdown.len() <= 120, "{}", page.markdown.len());
         assert_eq!(server.await.unwrap(), 1);
     }
 }
