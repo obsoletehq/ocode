@@ -1490,3 +1490,42 @@ async fn background_subagent_reports_back_into_the_conversation() {
         requests.len()
     );
 }
+#[tokio::test]
+async fn run_writes_an_event_journal_for_each_task() {
+    test_key();
+    let mock = MockServer::start(|_, _| Reply::sse(sse_text("journal note"))).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".ocode")).unwrap();
+    std::fs::write(
+        dir.path().join(".ocode/config.toml"),
+        project_toml(&mock.base_url, "gh"),
+    )
+    .unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(dir.path())
+        .args(["run", "say hello"])
+        .env("OCODE_TEST_API_KEY", "test-key")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let journal_dir = dir.path().join(".ocode/journal");
+    let files: Vec<_> = std::fs::read_dir(&journal_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "expected one journal file, got {files:?}");
+    let content = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(content.contains("journal note"), "{content}");
+    assert!(
+        content
+            .lines()
+            .all(|line| serde_json::from_str::<Value>(line).is_ok()),
+        "journal lines must be json"
+    );
+}

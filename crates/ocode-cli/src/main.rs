@@ -385,16 +385,21 @@ async fn run_task(
         task_id: None,
         prompt,
         mode: Some(mode),
-        cwd: Some(project_root),
+        cwd: Some(project_root.clone()),
         agent,
     })?;
 
+    let journal_path = project_root
+        .join(".ocode")
+        .join("journal")
+        .join(format!("{task_id}.ndjson"));
     let mut streamed = String::new();
     let mut at_line_start = true;
     loop {
         let Some(event) = rx.recv().await else {
             break;
         };
+        append_event(&journal_path, &event);
         match &event {
             Event::AgentDelta { text, .. } => {
                 streamed.push_str(text);
@@ -453,6 +458,23 @@ async fn run_task(
     }
     let _ = task_id;
     Ok(())
+}
+
+fn append_event(path: &std::path::Path, event: &Event) {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(line) = serde_json::to_string(event) else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 const TOOL_PREVIEW_CHARS: usize = 80;

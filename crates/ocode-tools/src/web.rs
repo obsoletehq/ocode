@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -1080,7 +1080,7 @@ fn extract_with_html_to_markdown(html: &str) -> Option<(Option<String>, String)>
 
 pub fn register_web_tools(registry: &mut ToolRegistry) {
     registry.register(Box::new(WebSearchTool));
-    registry.register(Box::new(WebFetchTool));
+    registry.register(Box::new(WebFetchTool::new()));
 }
 
 struct WebSearchTool;
@@ -1139,7 +1139,41 @@ impl Tool for WebSearchTool {
     }
 }
 
-struct WebFetchTool;
+const FETCH_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct FetchCache {
+    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, FetchedPage)>>,
+}
+
+impl FetchCache {
+    fn get(&self, url: &str) -> Option<FetchedPage> {
+        let entries = self.entries.lock().ok()?;
+        let (stored_at, page) = entries.get(url)?;
+        if stored_at.elapsed() > FETCH_CACHE_TTL {
+            return None;
+        }
+        Some(page.clone())
+    }
+
+    fn insert(&self, url: String, page: FetchedPage) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(url, (std::time::Instant::now(), page));
+        }
+    }
+}
+
+struct WebFetchTool {
+    cache: Arc<FetchCache>,
+}
+
+impl WebFetchTool {
+    fn new() -> Self {
+        Self {
+            cache: Arc::new(FetchCache::default()),
+        }
+    }
+}
 
 #[async_trait]
 impl Tool for WebFetchTool {
@@ -1180,15 +1214,27 @@ impl Tool for WebFetchTool {
             Some(host) => host.to_owned(),
             None => return Ok(error_result(call, "URL has no host")),
         };
+        if let Some(mut page) = self.cache.get(&url) {
+            if let Some(limit) = max_bytes {
+                let (markdown, truncated) = cap_text(&page.markdown, limit);
+                page.markdown = markdown;
+                page.truncated |= truncated;
+            }
+            return Ok(ToolResult::ok(
+                call.id.clone(),
+                wrap_untrusted(&page.markdown),
+            ));
+        }
         if let Some(denied) = authorize_domain(ctx, call, &host).await {
             return Ok(denied);
         }
         let client = WebClient::new(ctx.config.web.clone());
         match client.fetch(&url, max_bytes).await {
-            Ok(page) => Ok(ToolResult::ok(
-                call.id.clone(),
-                wrap_untrusted(&page.markdown),
-            )),
+            Ok(page) => {
+                let content = wrap_untrusted(&page.markdown);
+                self.cache.insert(url, page);
+                Ok(ToolResult::ok(call.id.clone(), content))
+            }
             Err(error) => Ok(error_result(call, error.to_string())),
         }
     }
@@ -1792,10 +1838,10 @@ mod tests {
         let ctx = context(dir.path(), config, approval.clone());
         let mut registry = ToolRegistry::new();
         register_web_tools(&mut registry);
-        for _ in 0..2 {
+        for path in ["page", "other"] {
             let result = registry
                 .execute(
-                    &call("web_fetch", json!({"url": format!("{base}/page")})),
+                    &call("web_fetch", json!({"url": format!("{base}/{path}")})),
                     &ctx,
                 )
                 .await
@@ -1948,5 +1994,25 @@ mod tests {
         let client = WebClient::new(config.web.clone());
         let page = client.fetch("https://example.com", None).await.unwrap();
         assert_eq!(page.markdown, "rendered text only");
+    }
+    #[tokio::test]
+    async fn repeated_fetch_of_the_same_url_uses_the_cache_without_asking_again() {
+        let html = "<html><head><title>Weather</title></head><body><article><p>Sunny 20C with a light breeze all afternoon and a clear evening</p></article></body></html>";
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = local_config(&base);
+        config.web.allow_domains = Vec::new();
+        let approval = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+        let ctx = context(dir.path(), config, approval.clone());
+        let mut registry = ToolRegistry::new();
+        register_web_tools(&mut registry);
+        let input = call("web_fetch", json!({"url": format!("{base}/page")}));
+        let first = registry.execute(&input, &ctx).await.unwrap();
+        assert!(!first.is_error, "{}", first.content);
+        let second = registry.execute(&input, &ctx).await.unwrap();
+        assert!(!second.is_error, "{}", second.content);
+        assert_eq!(first.content, second.content);
+        assert_eq!(approval.requests().len(), 1);
+        assert_eq!(server.await.unwrap(), 1);
     }
 }
