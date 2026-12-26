@@ -1,16 +1,17 @@
-//! NDJSON v1 protocol for `ocode serve`: commands, sequenced events, replay, and delta coalescing.
+//! NDJSON v2 protocol for `ocode serve`: commands, sequenced events, replay, and delta coalescing.
 
 use std::borrow::Borrow;
 use std::collections::VecDeque;
 
 use ocode_core::{
-    ApprovalCategory, ApprovalDecision, BudgetSnapshot, OcodeError, PrDecision, Result, SessionId,
-    TaskId, TaskStatus, WorkflowMode,
+    AgentId, AgentStop, ApprovalCategory, ApprovalDecision, BudgetSnapshot, CompactionTrigger,
+    ContextUsage, OcodeError, PolicyMode, PrDecision, Result, SessionId, TaskId, TaskStatus,
+    TodoItem, WorkflowMode,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DEFAULT_REPLAY_CAPACITY: usize = 1024;
 pub const DEFAULT_DELTA_FLUSH_BYTES: usize = 4096;
 
@@ -103,6 +104,11 @@ pub enum Event {
         description: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        /// The rule an "always allow" answer would save.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_preview: Option<String>,
     },
     #[serde(rename = "budget.warning")]
     BudgetWarning {
@@ -128,6 +134,64 @@ pub enum Event {
     },
     #[serde(rename = "error")]
     Error { code: String, message: String },
+    #[serde(rename = "turn.started")]
+    TurnStarted { task_id: TaskId },
+    #[serde(rename = "turn.completed")]
+    TurnCompleted {
+        task_id: TaskId,
+        stop: AgentStop,
+        duration_ms: u64,
+        snapshot: BudgetSnapshot,
+    },
+    #[serde(rename = "user.message")]
+    UserMessage { task_id: TaskId, text: String },
+    #[serde(rename = "thinking.delta")]
+    ThinkingDelta { task_id: TaskId, text: String },
+    #[serde(rename = "thinking.done")]
+    ThinkingDone { task_id: TaskId, duration_ms: u64 },
+    #[serde(rename = "tool.output")]
+    ToolOutput {
+        task_id: TaskId,
+        call_id: String,
+        chunk: String,
+    },
+    #[serde(rename = "context.usage")]
+    ContextUsage {
+        task_id: TaskId,
+        usage: ContextUsage,
+    },
+    #[serde(rename = "compaction.started")]
+    CompactionStarted {
+        task_id: TaskId,
+        trigger: CompactionTrigger,
+        tokens_before: u64,
+    },
+    #[serde(rename = "compaction.completed")]
+    CompactionCompleted {
+        task_id: TaskId,
+        trigger: CompactionTrigger,
+        tokens_before: u64,
+        tokens_after: u64,
+        summary: String,
+    },
+    #[serde(rename = "mode.changed")]
+    ModeChanged { task_id: TaskId, mode: PolicyMode },
+    #[serde(rename = "model.changed")]
+    ModelChanged { task_id: TaskId, model: String },
+    #[serde(rename = "todos.updated")]
+    TodosUpdated {
+        task_id: TaskId,
+        items: Vec<TodoItem>,
+    },
+    #[serde(rename = "subagent.status")]
+    SubagentStatus {
+        task_id: TaskId,
+        agent_id: AgentId,
+        goal: String,
+        status: TaskStatus,
+    },
+    #[serde(rename = "session.renamed")]
+    SessionRenamed { task_id: TaskId, title: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -380,6 +444,8 @@ mod tests {
                 category: ApprovalCategory::ShellDestructive,
                 description: "run rm -rf".into(),
                 command: Some("rm -rf /".into()),
+                tool: Some("shell".into()),
+                rule_preview: Some("allow shell: rm *".into()),
             },
             Event::BudgetWarning {
                 task_id: task_id(),
@@ -408,6 +474,86 @@ mod tests {
             Event::Error {
                 code: "invalid".into(),
                 message: "bad request".into(),
+            },
+            Event::TurnStarted { task_id: task_id() },
+            Event::TurnCompleted {
+                task_id: task_id(),
+                stop: AgentStop::AwaitingInput,
+                duration_ms: 12,
+                snapshot: snapshot(),
+            },
+            Event::UserMessage {
+                task_id: task_id(),
+                text: "hi".into(),
+            },
+            Event::ThinkingDelta {
+                task_id: task_id(),
+                text: "hmm".into(),
+            },
+            Event::ThinkingDone {
+                task_id: task_id(),
+                duration_ms: 900,
+            },
+            Event::ToolOutput {
+                task_id: task_id(),
+                call_id: "call-1".into(),
+                chunk: "line\n".into(),
+            },
+            Event::ContextUsage {
+                task_id: task_id(),
+                usage: ContextUsage {
+                    context_window: 1000,
+                    used_tokens: 10,
+                    free_tokens: 990,
+                    auto_compact: true,
+                    auto_compact_at: 780,
+                    buffer_tokens: 220,
+                    estimated: true,
+                    categories: vec![ocode_core::ContextCategory {
+                        key: "messages".into(),
+                        label: "Messages".into(),
+                        tokens: 10,
+                    }],
+                },
+            },
+            Event::CompactionStarted {
+                task_id: task_id(),
+                trigger: CompactionTrigger::Auto,
+                tokens_before: 800,
+            },
+            Event::CompactionCompleted {
+                task_id: task_id(),
+                trigger: CompactionTrigger::Manual,
+                tokens_before: 800,
+                tokens_after: 100,
+                summary: "s".into(),
+            },
+            Event::ModeChanged {
+                task_id: task_id(),
+                mode: PolicyMode::Plan,
+            },
+            Event::ModelChanged {
+                task_id: task_id(),
+                model: "m".into(),
+            },
+            Event::TodosUpdated {
+                task_id: task_id(),
+                items: vec![TodoItem {
+                    id: "1".into(),
+                    text: "do".into(),
+                    status: ocode_core::TodoStatus::InProgress,
+                    note: None,
+                }],
+            },
+            Event::SubagentStatus {
+                task_id: task_id(),
+                agent_id: AgentId::new("a-1"),
+                goal: "look".into(),
+                status: TaskStatus::Working,
+            },
+            Event::SessionRenamed {
+                task_id: task_id(),
+                title: "t".into(),
             },
         ]
     }

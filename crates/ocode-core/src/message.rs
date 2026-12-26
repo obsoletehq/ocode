@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::mode::Effort;
 use crate::tool::ToolSpec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +159,8 @@ pub struct CompletionRequest {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub temperature: Option<f32>,
+    /// `None` leaves the choice to the role configuration.
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone)]

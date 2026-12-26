@@ -265,6 +265,7 @@ fn request() -> CompletionRequest {
         tools: Vec::new(),
         max_tokens: 256,
         temperature: Some(0.9),
+        effort: None,
     }
 }
 

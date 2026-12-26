@@ -605,6 +605,7 @@ mod tests {
             }],
             max_tokens: 0,
             temperature: Some(0.9),
+            effort: None,
         };
         let built = build_request(&provider, &role(), &request, "sk-test", true).unwrap();
         assert_eq!(built.url, "http://127.0.0.1:9/v1/chat/completions");
@@ -649,6 +650,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 12,
             temperature: Some(0.5),
+            effort: None,
         };
         let built = build_request(&provider, &role(), &request, "k", false).unwrap();
         assert_eq!(built.url, "http://127.0.0.1:9/v1/chat/completions");
@@ -693,6 +695,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 50,
             temperature: None,
+            effort: None,
         };
         let built = build_request(&provider, &role(), &request, "k", false).unwrap();
         let messages = built.body["messages"].as_array().unwrap();

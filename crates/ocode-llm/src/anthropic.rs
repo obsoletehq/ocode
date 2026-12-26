@@ -556,6 +556,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 128,
             temperature: None,
+            effort: None,
         }
     }
 

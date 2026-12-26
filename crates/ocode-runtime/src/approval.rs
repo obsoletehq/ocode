@@ -91,6 +91,8 @@ impl ApprovalBroker for ProtocolApprovalBroker {
             category: request.category,
             description: request.description,
             command: request.command,
+            rule_preview: Some(ocode_policy::always_rule(&request.tool, &request.subject).render()),
+            tool: Some(request.tool),
         });
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(decision)) => decision,

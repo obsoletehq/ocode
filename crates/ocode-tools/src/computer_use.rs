@@ -410,6 +410,7 @@ mod tests {
             approval,
             taste: None,
             todos: Arc::new(TodoStore::new()),
+            output: None,
         }
     }
 

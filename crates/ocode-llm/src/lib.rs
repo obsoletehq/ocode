@@ -87,6 +87,7 @@ impl LlmClient {
         let parsed = match provider.dialect {
             Dialect::Openai => openai::parse_response(&body, provider)?,
             Dialect::Anthropic => anthropic::parse_response(&body)?,
+            Dialect::ClaudeCli => return Err(claude_cli_unsupported()),
         };
         self.record_usage(provider, &parsed.usage);
         Ok(parsed)
@@ -237,7 +238,10 @@ impl StreamState {
     fn new(provider: &ProviderConfig) -> Self {
         match provider.dialect {
             Dialect::Openai => Self::Openai(openai::StreamState::new(provider)),
-            Dialect::Anthropic => Self::Anthropic(anthropic::StreamState::new()),
+            // `prepare_request` rejects `claude_cli` before a stream exists.
+            Dialect::Anthropic | Dialect::ClaudeCli => {
+                Self::Anthropic(anthropic::StreamState::new())
+            }
         }
     }
 
@@ -270,6 +274,7 @@ fn prepare_request(
     let http_request = match provider.dialect {
         Dialect::Openai => openai::build_request(provider, role, request, api_key, stream)?,
         Dialect::Anthropic => anthropic::build_request(provider, role, request, api_key, stream)?,
+        Dialect::ClaudeCli => return Err(claude_cli_unsupported()),
     };
     let body = serde_json::to_vec(&http_request.body)
         .map_err(|error| OcodeError::Llm(format!("cannot serialize request body: {error}")))?;
@@ -413,6 +418,10 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+fn claude_cli_unsupported() -> OcodeError {
+    OcodeError::Llm("claude_cli providers run through the claude CLI, not over HTTP".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +513,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 0,
             temperature: None,
+            effort: None,
         };
         assert_eq!(effective_model(&role, &empty), "role-model");
         assert_eq!(effective_max_tokens(&role, &empty), 77);

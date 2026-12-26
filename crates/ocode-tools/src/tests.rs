@@ -125,6 +125,7 @@ fn context(
         approval,
         taste,
         todos: Arc::new(TodoStore::new()),
+        output: None,
     }
 }
 

@@ -13,8 +13,9 @@ pub mod computer_use;
 #[cfg(test)]
 mod tests;
 
+pub use ocode_core::{TodoItem, TodoStatus};
 pub use patch::apply_unified_diff;
-pub use todo::{TodoItem, TodoStatus, TodoStore};
+pub use todo::TodoStore;
 pub use tools::register_builtins;
 pub use web::{SearchHit, WebClient, is_blocked_ip, register_web_tools, validate_url};
 
@@ -86,6 +87,9 @@ pub trait Tool: Send + Sync {
     async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult>;
 }
 
+/// Receives live output of a running tool as `(call_id, chunk)`.
+pub type ToolOutput = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct ToolContext {
     pub workspace_root: PathBuf,
     pub project_root: PathBuf,
@@ -95,6 +99,7 @@ pub struct ToolContext {
     pub approval: Arc<dyn ApprovalBroker>,
     pub taste: Option<Arc<dyn TasteBridge>>,
     pub todos: Arc<TodoStore>,
+    pub output: Option<ToolOutput>,
 }
 
 #[derive(Default)]
