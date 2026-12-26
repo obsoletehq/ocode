@@ -8,27 +8,41 @@ use ocode_core::{
 use serde_json::{Map, Value, json};
 
 use crate::sse::SseEvent;
+use crate::thinking::{self, REDACTED_PREFIX, TOOL_EXTRA_PREFIX};
 use crate::{
-    HttpRequest, StreamEvent, effective_max_tokens, effective_model, error_message,
+    HttpRequest, RequestOptions, StreamEvent, effective_max_tokens, effective_model, error_message,
     parse_tool_arguments, temperature_value,
 };
 
-const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+pub(crate) const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub(crate) fn build_request(
     provider: &ProviderConfig,
     role: &RoleConfig,
     request: &CompletionRequest,
-    api_key: &str,
-    stream: bool,
+    api_key: Option<&str>,
+    options: RequestOptions,
 ) -> Result<HttpRequest> {
     let url = format!("{}/messages", provider.base_url.trim_end_matches('/'));
-    let mut body = Map::new();
-    body.insert("model".into(), json!(effective_model(role, request)));
-    body.insert(
-        "max_tokens".into(),
-        json!(effective_max_tokens(role, request)),
+    let model = effective_model(role, request);
+    let configured_max_tokens = effective_max_tokens(role, request);
+    let plan = thinking::anthropic(
+        &model,
+        role,
+        request,
+        configured_max_tokens,
+        options.reasoning,
     );
+    let mut body = Map::new();
+    body.insert("model".into(), json!(model));
+    body.insert("max_tokens".into(), json!(plan.max_tokens));
+    let reasoning = plan.thinking.is_some() || plan.output_config.is_some();
+    if let Some(thinking) = plan.thinking {
+        body.insert("thinking".into(), thinking);
+    }
+    if let Some(output_config) = plan.output_config {
+        body.insert("output_config".into(), output_config);
+    }
     if let Some(system) = &request.system {
         let system_value = if provider.supports_prompt_cache {
             json!([{
@@ -41,12 +55,17 @@ pub(crate) fn build_request(
         };
         body.insert("system".into(), system_value);
     }
-    body.insert(
-        "messages".into(),
-        Value::Array(build_messages(&request.messages)),
+    let mut messages = build_messages(
+        &request.messages,
+        thinking::is_claude(&model),
+        options.history_thinking,
     );
+    if provider.supports_prompt_cache {
+        cache_last_block(&mut messages);
+    }
+    body.insert("messages".into(), Value::Array(messages));
     if !request.tools.is_empty() {
-        let tools = request
+        let mut tools: Vec<Value> = request
             .tools
             .iter()
             .map(|tool| {
@@ -57,37 +76,68 @@ pub(crate) fn build_request(
                 })
             })
             .collect();
+        if provider.supports_prompt_cache
+            && let Some(last) = tools.last_mut()
+        {
+            last["cache_control"] = json!({"type": "ephemeral"});
+        }
         body.insert("tools".into(), Value::Array(tools));
     }
     if provider.supports_temperature
+        && !plan.omit_temperature
         && let Some(temperature) = request.temperature.or(role.temperature)
     {
         body.insert("temperature".into(), temperature_value(temperature));
     }
-    body.insert("stream".into(), json!(stream));
+    body.insert("stream".into(), json!(options.stream));
     let version = provider
         .anthropic_version
         .as_deref()
         .unwrap_or(DEFAULT_ANTHROPIC_VERSION);
+    let mut headers = vec![
+        ("anthropic-version".into(), version.to_owned()),
+        ("content-type".into(), "application/json".into()),
+    ];
+    if let Some(api_key) = api_key {
+        headers.push(("x-api-key".into(), api_key.to_owned()));
+    }
+    if let Some(beta) = plan.beta {
+        headers.push(("anthropic-beta".into(), beta.to_owned()));
+    }
     Ok(HttpRequest {
         url,
-        headers: vec![
-            ("x-api-key".into(), api_key.to_owned()),
-            ("anthropic-version".into(), version.to_owned()),
-            ("content-type".into(), "application/json".into()),
-        ],
+        headers,
         body: Value::Object(body),
+        reasoning,
+        raised_max_tokens: plan.max_tokens > configured_max_tokens,
     })
 }
 
-fn build_messages(messages: &[Message]) -> Vec<Value> {
+/// Caches the conversation up to here, so the next step of a loop reads it back.
+fn cache_last_block(messages: &mut [Value]) {
+    let block = messages
+        .iter_mut()
+        .rev()
+        .filter_map(|message| message.get_mut("content").and_then(Value::as_array_mut))
+        .flat_map(|blocks| blocks.iter_mut().rev())
+        .find(|block| match block["type"].as_str() {
+            Some("thinking" | "redacted_thinking") => false,
+            Some("text") => block["text"].as_str().is_some_and(|text| !text.is_empty()),
+            _ => true,
+        });
+    if let Some(block) = block {
+        block["cache_control"] = json!({"type": "ephemeral"});
+    }
+}
+
+fn build_messages(messages: &[Message], claude: bool, keep_thinking: bool) -> Vec<Value> {
     let mut merged: Vec<(&str, Vec<Value>)> = Vec::new();
     for message in messages {
         let role = match message.role {
             Role::Assistant => "assistant",
             Role::System | Role::User | Role::Tool => "user",
         };
-        let blocks = convert_blocks(&message.content);
+        let blocks = convert_blocks(&message.content, claude, keep_thinking);
         if blocks.is_empty() {
             continue;
         }
@@ -102,19 +152,28 @@ fn build_messages(messages: &[Message]) -> Vec<Value> {
         .collect()
 }
 
-fn convert_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
+fn convert_thinking(text: &str, signature: Option<&str>, claude: bool) -> Option<Value> {
+    match signature {
+        Some(signature) if signature.starts_with(TOOL_EXTRA_PREFIX) => None,
+        Some(signature) => Some(match signature.strip_prefix(REDACTED_PREFIX) {
+            Some(data) => json!({"type": "redacted_thinking", "data": data}),
+            None => json!({"type": "thinking", "thinking": text, "signature": signature}),
+        }),
+        // Claude rejects unsigned thinking, which is what other providers' models produce.
+        None if claude => None,
+        None => Some(json!({"type": "thinking", "thinking": text})),
+    }
+}
+
+fn convert_blocks(blocks: &[ContentBlock], claude: bool, keep_thinking: bool) -> Vec<Value> {
     let mut out = Vec::new();
     for block in blocks {
         match block {
             ContentBlock::Text { text } => out.push(json!({"type": "text", "text": text})),
             ContentBlock::Thinking { text, signature } => {
-                let mut entry = Map::new();
-                entry.insert("type".into(), json!("thinking"));
-                entry.insert("thinking".into(), json!(text));
-                if let Some(signature) = signature {
-                    entry.insert("signature".into(), json!(signature));
+                if keep_thinking {
+                    out.extend(convert_thinking(text, signature.as_deref(), claude));
                 }
-                out.push(Value::Object(entry));
             }
             ContentBlock::ToolUse { id, name, input } => out.push(json!({
                 "type": "tool_use",
@@ -139,6 +198,14 @@ fn convert_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
         }
     }
     out
+}
+
+fn redacted_block(block: &Value) -> ContentBlock {
+    let data = block.get("data").and_then(Value::as_str).unwrap_or("");
+    ContentBlock::Thinking {
+        text: String::new(),
+        signature: Some(format!("{REDACTED_PREFIX}{data}")),
+    }
 }
 
 pub(crate) fn parse_response(body: &[u8]) -> Result<CompletionResponse> {
@@ -187,6 +254,7 @@ fn parse_content_blocks(value: Option<&Value>) -> Result<Vec<ContentBlock>> {
                     signature,
                 });
             }
+            Some("redacted_thinking") => content.push(redacted_block(block)),
             Some("tool_use") => {
                 let id = block
                     .get("id")
@@ -258,6 +326,7 @@ enum BlockAccum {
         name: String,
         arguments: String,
     },
+    Redacted(ContentBlock),
 }
 
 pub(crate) struct StreamState {
@@ -265,6 +334,7 @@ pub(crate) struct StreamState {
     stop_reason: Option<String>,
     usage: Usage,
     usage_emitted: bool,
+    stopped: bool,
 }
 
 impl StreamState {
@@ -274,7 +344,12 @@ impl StreamState {
             stop_reason: None,
             usage: Usage::default(),
             usage_emitted: false,
+            stopped: false,
         }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.stopped || self.stop_reason.is_some()
     }
 
     pub(crate) fn handle_event(
@@ -331,7 +406,7 @@ impl StreamState {
                     on_event(StreamEvent::Usage(self.usage));
                 }
             }
-            "message_stop" => {}
+            "message_stop" => self.stopped = true,
             "ping" => {}
             "error" => {
                 let error = value.get("error").cloned().unwrap_or(value);
@@ -380,6 +455,10 @@ impl StreamState {
                 }
                 self.blocks
                     .insert(index, BlockAccum::Thinking { text, signature });
+            }
+            Some("redacted_thinking") => {
+                self.blocks
+                    .insert(index, BlockAccum::Redacted(redacted_block(&block)));
             }
             Some("tool_use") => {
                 let id = block
@@ -486,8 +565,11 @@ impl StreamState {
                     } else {
                         Some(signature)
                     };
-                    content.push(ContentBlock::Thinking { text, signature });
+                    if !text.is_empty() || signature.is_some() {
+                        content.push(ContentBlock::Thinking { text, signature });
+                    }
                 }
+                BlockAccum::Redacted(block) => content.push(block),
                 BlockAccum::ToolUse {
                     id,
                     name,
@@ -546,6 +628,20 @@ mod tests {
             temperature: Some(0.2),
             ..RoleConfig::default()
         }
+    }
+
+    fn build(
+        provider: &ProviderConfig,
+        request: &CompletionRequest,
+        api_key: &str,
+        stream: bool,
+    ) -> Result<HttpRequest> {
+        let options = RequestOptions {
+            stream,
+            reasoning: true,
+            history_thinking: true,
+        };
+        build_request(provider, &role(), request, Some(api_key), options)
     }
 
     fn request() -> CompletionRequest {
@@ -691,7 +787,7 @@ mod tests {
             anthropic_version: Some("2024-01-01".into()),
             ..provider()
         };
-        let built = build_request(&provider, &role(), &request(), "sk-ant", true).unwrap();
+        let built = build(&provider, &request(), "sk-ant", true).unwrap();
         assert_eq!(built.url, "http://127.0.0.1:9/messages");
         assert_eq!(built.body["model"], "claude-sonnet-4-5");
         assert_eq!(built.body["max_tokens"], 128);
@@ -730,7 +826,7 @@ mod tests {
         };
         let mut request = request();
         request.temperature = Some(0.7);
-        let built = build_request(&provider, &role(), &request, "sk-ant", false).unwrap();
+        let built = build(&provider, &request, "sk-ant", false).unwrap();
         assert_eq!(built.body["system"], "be brief");
         assert!(built.body.get("temperature").is_none());
         assert_eq!(built.body["stream"], false);
@@ -774,7 +870,7 @@ mod tests {
                 vec![ContentBlock::tool_result("toolu_1b", "ok", false)],
             ),
         ];
-        let built = build_request(&provider(), &role(), &request, "k", false).unwrap();
+        let built = build(&provider(), &request, "k", false).unwrap();
         assert_eq!(
             built.body["tools"][0],
             json!({

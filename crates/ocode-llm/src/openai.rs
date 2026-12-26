@@ -8,8 +8,9 @@ use ocode_core::{
 use serde_json::{Map, Value, json};
 
 use crate::sse::SseEvent;
+use crate::thinking::{self, TOOL_EXTRA_PREFIX};
 use crate::{
-    HttpRequest, StreamEvent, effective_max_tokens, effective_model, error_message,
+    HttpRequest, RequestOptions, StreamEvent, effective_max_tokens, effective_model, error_message,
     parse_tool_arguments, temperature_value,
 };
 
@@ -17,8 +18,8 @@ pub(crate) fn build_request(
     provider: &ProviderConfig,
     role: &RoleConfig,
     request: &CompletionRequest,
-    api_key: &str,
-    stream: bool,
+    api_key: Option<&str>,
+    options: RequestOptions,
 ) -> Result<HttpRequest> {
     let url = format!(
         "{}/chat/completions",
@@ -26,11 +27,22 @@ pub(crate) fn build_request(
     );
     let mut body = Map::new();
     body.insert("model".into(), json!(effective_model(role, request)));
+    let configured_max_tokens = effective_max_tokens(role, request);
+    let effort = options
+        .reasoning
+        .then(|| thinking::resolve_effort(role, request))
+        .flatten();
+    let plan = thinking::openai(provider, effort, configured_max_tokens);
+    let reasoning = !plan.fields.is_empty();
     body.insert(
         provider.max_tokens_field.as_str().into(),
-        json!(effective_max_tokens(role, request)),
+        json!(plan.max_tokens),
     );
+    for (name, value) in plan.fields {
+        body.insert(name.into(), value);
+    }
     if provider.supports_temperature
+        && !plan.omit_temperature
         && let Some(temperature) = request.temperature.or(role.temperature)
     {
         body.insert("temperature".into(), temperature_value(temperature));
@@ -60,17 +72,20 @@ pub(crate) fn build_request(
             .collect();
         body.insert("tools".into(), Value::Array(tools));
     }
-    body.insert("stream".into(), json!(stream));
-    if stream && provider.stream_include_usage {
+    body.insert("stream".into(), json!(options.stream));
+    if options.stream && provider.stream_include_usage {
         body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+    let mut headers = vec![("content-type".into(), "application/json".into())];
+    if let Some(api_key) = api_key {
+        headers.push(("authorization".into(), format!("Bearer {api_key}")));
     }
     Ok(HttpRequest {
         url,
-        headers: vec![
-            ("authorization".into(), format!("Bearer {api_key}")),
-            ("content-type".into(), "application/json".into()),
-        ],
+        headers,
         body: Value::Object(body),
+        reasoning,
+        raised_max_tokens: plan.max_tokens > configured_max_tokens,
     })
 }
 
@@ -125,21 +140,32 @@ fn append_message(
             let mut text = String::new();
             let mut thinking = String::new();
             let mut tool_calls = Vec::new();
+            let mut extras = Vec::new();
             for block in &message.content {
                 match block {
                     ContentBlock::Text { text: value } => text.push_str(value),
-                    ContentBlock::Thinking { text: value, .. } => thinking.push_str(value),
+                    ContentBlock::Thinking {
+                        text: value,
+                        signature,
+                    } => {
+                        thinking.push_str(value);
+                        extras.extend(signature.as_deref().and_then(parse_tool_extra));
+                    }
                     ContentBlock::ToolUse { id, name, input } => {
                         let arguments = serde_json::to_string(input).map_err(|error| {
                             OcodeError::Llm(format!(
                                 "cannot serialize tool call arguments: {error}"
                             ))
                         })?;
-                        tool_calls.push(json!({
+                        let mut call = json!({
                             "id": id,
                             "type": "function",
                             "function": {"name": name, "arguments": arguments},
-                        }));
+                        });
+                        if let Some((_, extra)) = extras.iter().find(|(call_id, _)| call_id == id) {
+                            call["extra_content"] = extra.clone();
+                        }
+                        tool_calls.push(call);
                     }
                     ContentBlock::ToolResult { .. } => {}
                 }
@@ -167,6 +193,32 @@ fn append_message(
     Ok(())
 }
 
+/// Some providers (Gemini's thought signatures) require data they put on a tool call to be
+/// sent back with it. It travels as an empty thinking block.
+fn tool_extra_block(call_id: &str, extra: &Value) -> ContentBlock {
+    ContentBlock::Thinking {
+        text: String::new(),
+        signature: Some(format!("{TOOL_EXTRA_PREFIX}{}", json!([call_id, extra]))),
+    }
+}
+
+fn parse_tool_extra(signature: &str) -> Option<(String, Value)> {
+    serde_json::from_str(signature.strip_prefix(TOOL_EXTRA_PREFIX)?).ok()
+}
+
+/// The reasoning text of a message or delta, whatever the server calls it.
+fn reasoning_text<'a>(value: &'a Value, configured: Option<&str>) -> Option<&'a str> {
+    configured
+        .into_iter()
+        .chain(["reasoning_content", "reasoning"])
+        .find_map(|field| {
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
+}
+
 pub(crate) fn parse_response(body: &[u8], provider: &ProviderConfig) -> Result<CompletionResponse> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| OcodeError::Llm(format!("invalid openai response: {error}")))?;
@@ -184,10 +236,7 @@ pub(crate) fn parse_response(body: &[u8], provider: &ProviderConfig) -> Result<C
         .get("message")
         .ok_or_else(|| OcodeError::Llm("openai response has no message".into()))?;
     let mut content = Vec::new();
-    if let Some(field) = &provider.reasoning_field
-        && let Some(thinking) = message.get(field).and_then(Value::as_str)
-        && !thinking.is_empty()
-    {
+    if let Some(thinking) = reasoning_text(message, provider.reasoning_field.as_deref()) {
         content.push(ContentBlock::Thinking {
             text: thinking.to_owned(),
             signature: None,
@@ -200,7 +249,13 @@ pub(crate) fn parse_response(body: &[u8], provider: &ProviderConfig) -> Result<C
     }
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in tool_calls {
-            content.push(parse_tool_call(call)?);
+            let block = parse_tool_call(call)?;
+            if let (ContentBlock::ToolUse { id, .. }, Some(extra)) =
+                (&block, call.get("extra_content"))
+            {
+                content.push(tool_extra_block(id, extra));
+            }
+            content.push(block);
         }
     }
     let has_tool_use = content
@@ -284,6 +339,7 @@ struct ToolCallAccum {
     id: String,
     name: String,
     arguments: String,
+    extra: Option<Value>,
 }
 
 pub(crate) struct StreamState {
@@ -293,6 +349,7 @@ pub(crate) struct StreamState {
     tool_calls: BTreeMap<usize, ToolCallAccum>,
     finish_reason: Option<String>,
     usage: Usage,
+    done: bool,
 }
 
 impl StreamState {
@@ -304,7 +361,12 @@ impl StreamState {
             tool_calls: BTreeMap::new(),
             finish_reason: None,
             usage: Usage::default(),
+            done: false,
         }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.done || self.finish_reason.is_some()
     }
 
     pub(crate) fn handle_event(
@@ -313,6 +375,7 @@ impl StreamState {
         on_event: &mut (dyn FnMut(StreamEvent) + Send),
     ) -> Result<()> {
         let data = event.data.trim();
+        self.done |= data == "[DONE]";
         if data.is_empty() || data == "[DONE]" {
             return Ok(());
         }
@@ -333,10 +396,7 @@ impl StreamState {
         };
         for choice in choices {
             if let Some(delta) = choice.get("delta") {
-                if let Some(field) = &self.reasoning_field
-                    && let Some(thinking) = delta.get(field).and_then(Value::as_str)
-                    && !thinking.is_empty()
-                {
+                if let Some(thinking) = reasoning_text(delta, self.reasoning_field.as_deref()) {
                     self.thinking.push_str(thinking);
                     on_event(StreamEvent::ThinkingDelta(thinking.to_owned()));
                 }
@@ -389,6 +449,9 @@ impl StreamState {
             entry.name.push_str(name);
         }
         entry.arguments.push_str(&arguments_delta);
+        if let Some(extra) = call.get("extra_content") {
+            entry.extra = Some(extra.clone());
+        }
         if id.is_some() || name.is_some() || !arguments_delta.is_empty() {
             on_event(StreamEvent::ToolCallDelta {
                 index,
@@ -421,6 +484,9 @@ impl StreamState {
                 )));
             }
             let input = parse_tool_arguments(&call.arguments, &call.name)?;
+            if let Some(extra) = &call.extra {
+                content.push(tool_extra_block(&call.id, extra));
+            }
             content.push(ContentBlock::ToolUse {
                 id: call.id,
                 name: call.name,
@@ -467,6 +533,20 @@ mod tests {
             temperature: Some(0.3),
             ..RoleConfig::default()
         }
+    }
+
+    fn build(
+        provider: &ProviderConfig,
+        request: &CompletionRequest,
+        api_key: &str,
+        stream: bool,
+    ) -> Result<HttpRequest> {
+        let options = RequestOptions {
+            stream,
+            reasoning: true,
+            history_thinking: true,
+        };
+        build_request(provider, &role(), request, Some(api_key), options)
     }
 
     fn run_fixture(fixture: &str, reasoning_field: Option<&str>) -> CompletionResponse {
@@ -576,10 +656,36 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_fields_are_ignored_when_provider_does_not_declare_one() {
-        let response = run_fixture(THINKING_FIXTURE, None);
-        assert_eq!(response.message.text(), "Answer");
-        assert_eq!(response.message.content.len(), 1);
+    fn common_reasoning_fields_are_read_without_configuration() {
+        for fixture in [
+            THINKING_FIXTURE.to_owned(),
+            THINKING_FIXTURE.replace("reasoning_content", "reasoning"),
+        ] {
+            let response = run_fixture(&fixture, None);
+            assert_eq!(response.message.text(), "Answer");
+            assert_eq!(
+                response.message.content[0],
+                ContentBlock::Thinking {
+                    text: "Let me think about it.".into(),
+                    signature: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn tool_call_extras_are_echoed_on_the_next_request() {
+        let extra = json!({"google": {"thought_signature": "abc"}});
+        let body = json!({"choices": [{"message": {"tool_calls": [{
+            "id": "c1",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": "{}"},
+            "extra_content": extra,
+        }]}}]});
+        let parsed = parse_response(body.to_string().as_bytes(), &provider(None)).unwrap();
+        let mut out = Vec::new();
+        append_message(&mut out, &parsed.message, &provider(None)).unwrap();
+        assert_eq!(out[0]["tool_calls"][0]["extra_content"], extra);
     }
 
     #[test]
@@ -607,7 +713,7 @@ mod tests {
             temperature: Some(0.9),
             effort: None,
         };
-        let built = build_request(&provider, &role(), &request, "sk-test", true).unwrap();
+        let built = build(&provider, &request, "sk-test", true).unwrap();
         assert_eq!(built.url, "http://127.0.0.1:9/v1/chat/completions");
         assert_eq!(built.body["model"], "gpt-5-mini");
         assert_eq!(built.body["max_completion_tokens"], 4096);
@@ -652,7 +758,7 @@ mod tests {
             temperature: Some(0.5),
             effort: None,
         };
-        let built = build_request(&provider, &role(), &request, "k", false).unwrap();
+        let built = build(&provider, &request, "k", false).unwrap();
         assert_eq!(built.url, "http://127.0.0.1:9/v1/chat/completions");
         assert_eq!(built.body["max_tokens"], 12);
         assert_eq!(built.body["temperature"], 0.5);
@@ -697,7 +803,7 @@ mod tests {
             temperature: None,
             effort: None,
         };
-        let built = build_request(&provider, &role(), &request, "k", false).unwrap();
+        let built = build(&provider, &request, "k", false).unwrap();
         let messages = built.body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         let assistant = &messages[1];
