@@ -132,7 +132,7 @@ and then proposes a pull request (`--yes` opens it without asking).
 | `ocode ui [--port N] [--no-open]` | web interface on `127.0.0.1` |
 | `ocode session list\|show\|rename\|delete\|export\|import` | saved chats |
 | `ocode trust` | allow this project's MCP servers and hooks, after showing them |
-| `ocode mcp list` | configured MCP servers |
+| `ocode mcp list` | configured MCP servers and whether they connect |
 | `ocode completions bash\|zsh\|fish\|powershell\|elvish` | shell completions |
 | `ocode doctor` | tools, providers, system resources |
 | `ocode serve` | NDJSON protocol on stdin and stdout |

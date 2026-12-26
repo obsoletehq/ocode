@@ -272,3 +272,18 @@ fn diff_undo_and_redo_use_checkpoints() {
     }
     assert!(sandbox.project().join("new.txt").exists());
 }
+
+#[test]
+fn ui_serves_on_the_loopback_address() {
+    use std::io::{BufRead, BufReader};
+
+    let sandbox = Sandbox::new(|_| Reply::text("unused"));
+    let mut child = sandbox.command(&["ui", "--no-open"]).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(line.starts_with("ocode ui: http://127.0.0.1:"), "{line:?}");
+}
