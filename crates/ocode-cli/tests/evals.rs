@@ -517,7 +517,11 @@ async fn eval_pr_cycle_waits_for_confirmation_then_opens() {
         if let Some(status) = manager.status_of(&task_id)
             && matches!(status, TaskStatus::Failed | TaskStatus::Cancelled)
         {
-            panic!("task ended before pr.ready: {status:?}");
+            let reason = sink.events().into_iter().find_map(|event| match event {
+                Event::TaskFailed { error, .. } => Some(error),
+                _ => None,
+            });
+            panic!("task ended before pr.ready: {status:?}: {reason:?}");
         }
         assert!(
             tokio::time::Instant::now() < deadline,
