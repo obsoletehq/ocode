@@ -455,10 +455,7 @@ impl LlmClient {
 
     fn record_usage(&self, provider: &ProviderConfig, usage: &Usage) {
         if let Some(budget) = &self.budget {
-            // The tracker has no cache-write counter, so writes count as input.
-            let mut billed = *usage;
-            billed.input_tokens += billed.cache_creation_tokens;
-            budget.record(&billed, &provider.pricing);
+            budget.record(usage, &provider.pricing);
         }
     }
 }

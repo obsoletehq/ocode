@@ -433,9 +433,10 @@ async fn anthropic_stream_sends_cache_control_and_headers() {
         Some(StreamEvent::Done(StopReason::EndTurn))
     ));
     let snapshot = budget.snapshot();
+    assert_eq!(snapshot.input_tokens, 25);
     assert_eq!(
-        snapshot.input_tokens,
-        25 + response.usage.cache_creation_tokens
+        snapshot.cache_creation_tokens,
+        response.usage.cache_creation_tokens
     );
     assert_eq!(snapshot.output_tokens, 12);
     assert_eq!(client.budget_status(), Some(BudgetStatus::Ok));

@@ -78,7 +78,7 @@ pub fn compute_usage(inputs: ContextInputs<'_>, runtime: &RuntimeConfig) -> Cont
     let mut used: u64 = categories.iter().map(|category| category.tokens).sum();
     let reported = inputs
         .reported
-        .map(|usage| usage.total_tokens() + usage.cache_creation_tokens)
+        .map(|usage| usage.total_tokens())
         .filter(|total| *total > 0);
     if let Some(total) = reported
         && used > 0
