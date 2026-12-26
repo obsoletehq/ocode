@@ -34,6 +34,9 @@ pub struct ExecOutput {
     pub duration_ms: u64,
 }
 
+/// Receives output while the command runs, as it is read from stdout or stderr.
+pub type OutputSink = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 pub struct Executor {
     rtk_enabled: bool,
@@ -61,6 +64,17 @@ impl Executor {
         &self,
         request: ExecRequest,
         cancel: Option<CancellationToken>,
+    ) -> Result<ExecOutput> {
+        self.run_streaming(request, cancel, None).await
+    }
+
+    /// [`Self::run`] that also hands each chunk to `sink` as it arrives. Each stream sends at
+    /// most `max_output_bytes`, then a single notice.
+    pub async fn run_streaming(
+        &self,
+        request: ExecRequest,
+        cancel: Option<CancellationToken>,
+        sink: Option<OutputSink>,
     ) -> Result<ExecOutput> {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
             return Err(OcodeError::Cancelled);
@@ -91,14 +105,14 @@ impl Executor {
         let tree = attach_tree(&child);
         let stdout_capture = Arc::new(Mutex::new(StreamCapture::new(request.max_output_bytes)));
         let stderr_capture = Arc::new(Mutex::new(StreamCapture::new(request.max_output_bytes)));
-        let stdout_task = child
-            .stdout
-            .take()
-            .map(|pipe| tokio::spawn(capture_stream(pipe, Arc::clone(&stdout_capture))));
-        let stderr_task = child
-            .stderr
-            .take()
-            .map(|pipe| tokio::spawn(capture_stream(pipe, Arc::clone(&stderr_capture))));
+        let stdout_task = child.stdout.take().map(|pipe| {
+            let live = LiveStream::new(sink.clone(), request.max_output_bytes);
+            tokio::spawn(capture_stream(pipe, Arc::clone(&stdout_capture), live))
+        });
+        let stderr_task = child.stderr.take().map(|pipe| {
+            let live = LiveStream::new(sink.clone(), request.max_output_bytes);
+            tokio::spawn(capture_stream(pipe, Arc::clone(&stderr_capture), live))
+        });
 
         let deadline = tokio::time::Instant::now() + Duration::from_millis(request.timeout_ms);
         let mut timed_out = false;
@@ -554,7 +568,84 @@ impl StreamCapture {
     }
 }
 
-async fn capture_stream<R: AsyncRead + Unpin>(mut reader: R, capture: Arc<Mutex<StreamCapture>>) {
+const LIVE_LIMIT_NOTICE: &str = "\n... [live output limit reached] ...\n";
+
+/// Turns raw reads into text chunks, holding back a character split across two reads.
+struct LiveStream {
+    sink: Option<OutputSink>,
+    pending: Vec<u8>,
+    remaining: usize,
+}
+
+impl LiveStream {
+    fn new(sink: Option<OutputSink>, limit: usize) -> Self {
+        Self {
+            sink,
+            pending: Vec::new(),
+            remaining: limit,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.sink.is_none() {
+            return;
+        }
+        self.pending.extend_from_slice(chunk);
+        let complete = complete_utf8_len(&self.pending);
+        self.emit(complete);
+    }
+
+    fn finish(&mut self) {
+        self.emit(self.pending.len());
+    }
+
+    fn emit(&mut self, length: usize) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        if length == 0 {
+            return;
+        }
+        let bytes: Vec<u8> = self.pending.drain(..length).collect();
+        if bytes.len() <= self.remaining {
+            self.remaining -= bytes.len();
+            sink(&String::from_utf8_lossy(&bytes));
+            return;
+        }
+        let end = floor_char_boundary(&bytes, self.remaining);
+        if end > 0 {
+            sink(&String::from_utf8_lossy(&bytes[..end]));
+        }
+        sink(LIVE_LIMIT_NOTICE);
+        self.sink = None;
+    }
+}
+
+/// The length of `bytes` without a trailing, not yet finished UTF-8 sequence.
+fn complete_utf8_len(bytes: &[u8]) -> usize {
+    let tail = bytes.len().saturating_sub(3);
+    for start in (tail..bytes.len()).rev() {
+        let width = match bytes[start] {
+            0x00..=0x7F => 1,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xFF => 4,
+            0x80..=0xBF => continue,
+        };
+        return if start + width > bytes.len() {
+            start
+        } else {
+            bytes.len()
+        };
+    }
+    bytes.len()
+}
+
+async fn capture_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    capture: Arc<Mutex<StreamCapture>>,
+    mut live: LiveStream,
+) {
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer).await {
@@ -564,10 +655,13 @@ async fn capture_stream<R: AsyncRead + Unpin>(mut reader: R, capture: Arc<Mutex<
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.push(&buffer[..read]);
+                drop(guard);
+                live.push(&buffer[..read]);
             }
             Err(_) => break,
         }
     }
+    live.finish();
 }
 
 async fn finish_capture(
@@ -832,6 +926,59 @@ mod tests {
         req.use_rtk = true;
         let output = executor.run(req, None).await.unwrap();
         assert_eq!(output.stdout, "hi\n");
+    }
+
+    fn collector() -> (OutputSink, Arc<Mutex<Vec<String>>>) {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let sink_chunks = Arc::clone(&chunks);
+        let sink: OutputSink = Arc::new(move |chunk: &str| {
+            sink_chunks.lock().unwrap().push(chunk.to_owned());
+        });
+        (sink, chunks)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_delivered_while_the_command_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let (sink, chunks) = collector();
+        let release = go.clone();
+        let seen = Arc::clone(&chunks);
+        let watcher = tokio::spawn(async move {
+            while seen.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            std::fs::write(release, "").unwrap();
+        });
+        let command = format!(
+            "echo first; while [ ! -f '{}' ]; do sleep 0.02; done; echo second >&2",
+            go.display()
+        );
+        let output = executor()
+            .run_streaming(request(&command, dir.path()), None, Some(sink))
+            .await
+            .unwrap();
+        watcher.await.unwrap();
+        assert!(!output.timed_out);
+        assert_eq!(*chunks.lock().unwrap(), ["first\n", "second\n"]);
+    }
+
+    #[test]
+    fn live_chunks_keep_characters_whole_and_stop_at_the_limit() {
+        let (sink, chunks) = collector();
+        let mut live = LiveStream::new(Some(sink), 8);
+        let text = "h\u{e9}\u{20ac}".as_bytes();
+        for byte in text {
+            live.push(std::slice::from_ref(byte));
+        }
+        live.push(b"abcdef");
+        live.push(b"more");
+        live.finish();
+        assert_eq!(
+            *chunks.lock().unwrap(),
+            ["h", "\u{e9}", "\u{20ac}", "ab", LIVE_LIMIT_NOTICE]
+        );
     }
 
     #[test]
