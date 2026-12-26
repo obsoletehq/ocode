@@ -2,16 +2,17 @@
 
 mod paths;
 mod schema;
+pub mod trust;
 
 pub use paths::{
     app_data_dir, global_config_path, global_taste_db_path, home_dir, project_config_path,
     project_taste_db_path, sessions_db_path,
 };
 pub use schema::{
-    Config, ConfigScope, CuBackend, Dialect, FetchExtractor, GithubConfig, MaxParallel,
-    MaxTokensField, OptimizationConfig, PolicyConfig, PromptsConfig, ProviderConfig, RoleConfig,
-    RuntimeConfig, SearchProvider, SubagentsConfig, TasteConfig, ToolsConfig, WebConfig,
-    WebRenderer, WorkflowConfig,
+    Config, ConfigScope, CuBackend, Dialect, FetchExtractor, GithubConfig, HookConfig, HooksConfig,
+    MaxParallel, MaxTokensField, McpConfig, McpServerConfig, OptimizationConfig, PolicyConfig,
+    PromptsConfig, ProviderConfig, RoleConfig, RuntimeConfig, SearchProvider, SubagentsConfig,
+    TasteConfig, ToolsConfig, WebConfig, WebRenderer, WorkflowConfig,
 };
 
 use std::path::Path;
@@ -21,25 +22,49 @@ use ocode_core::{BudgetLimits, OcodeError, Result, WorkflowMode};
 
 impl Config {
     pub fn load(project_root: Option<&Path>) -> Result<Self> {
-        let mut merged = toml::Value::Table(Default::default());
         let global_path = global_config_path();
-        if global_path.exists() {
-            merge_file(&mut merged, &global_path)?;
-        }
-        if let Some(root) = project_root {
-            let project_path = project_config_path(root);
-            if project_path.exists() {
-                merge_file(&mut merged, &project_path)?;
-            }
-        }
-        Self::from_value(merged)
+        let global = read_layer(&global_path)?;
+        let project = match project_root {
+            Some(root) => read_layer(&project_config_path(root))?,
+            None => empty_table(),
+        };
+        Self::from_layers(global, project)
     }
 
     pub fn from_toml_str(global: &str, project: &str) -> Result<Self> {
-        let mut merged = toml::Value::Table(Default::default());
-        merge_str(&mut merged, global)?;
-        merge_str(&mut merged, project)?;
-        Self::from_value(merged)
+        Self::from_layers(parse_layer(global)?, parse_layer(project)?)
+    }
+
+    /// Merges the project layer over the global one. MCP servers and hooks of the project stay
+    /// apart so they can be gated on trust, and a project cannot choose the `claude` binary.
+    fn from_layers(mut global: toml::Value, mut project: toml::Value) -> Result<Self> {
+        reject_secret_keys(&project, "")?;
+        let (mut mcp, mut hooks) = (None, None);
+        if let Some(table) = project.as_table_mut() {
+            mcp = table.remove("mcp");
+            hooks = table.remove("hooks");
+            if let Some(providers) = table.get_mut("providers").and_then(|v| v.as_table_mut()) {
+                for (_, provider) in providers.iter_mut() {
+                    if let Some(provider) = provider.as_table_mut() {
+                        provider.remove("cli_bin");
+                    }
+                }
+            }
+        }
+        merge_value(&mut global, &project);
+        let mut config = Self::from_value(global)?;
+        if let Some(mcp) = mcp {
+            config.project_mcp = mcp
+                .try_into()
+                .map_err(|error| OcodeError::Config(format!("invalid project mcp: {error}")))?;
+        }
+        if let Some(hooks) = hooks {
+            config.project_hooks = hooks
+                .try_into()
+                .map_err(|error| OcodeError::Config(format!("invalid project hooks: {error}")))?;
+        }
+        validate_extensions(&config.project_mcp, &config.project_hooks)?;
+        Ok(config)
     }
 
     pub fn from_value(value: toml::Value) -> Result<Self> {
@@ -81,14 +106,21 @@ impl Config {
                 "subagents.max_parallel must be at least 1 or auto".into(),
             ));
         }
+        validate_extensions(&self.mcp, &self.hooks)?;
         for (name, provider) in &self.providers {
-            if !is_env_var_name(&provider.api_key_env) {
+            let claude_cli = provider.dialect == Dialect::ClaudeCli;
+            if claude_cli && provider.cli_bin.trim().is_empty() {
+                return Err(OcodeError::Config(format!(
+                    "providers.{name}.cli_bin must not be empty"
+                )));
+            }
+            if !claude_cli && !is_env_var_name(&provider.api_key_env) {
                 return Err(OcodeError::Config(format!(
                     "providers.{name}.api_key_env must be an environment variable name, got {:?}",
                     provider.api_key_env
                 )));
             }
-            if provider.base_url.trim().is_empty() {
+            if !claude_cli && provider.base_url.trim().is_empty() {
                 return Err(OcodeError::Config(format!(
                     "providers.{name}.base_url must not be empty"
                 )));
@@ -165,6 +197,11 @@ impl Config {
             .providers
             .get(provider_name)
             .ok_or_else(|| OcodeError::Config(format!("unknown provider {provider_name:?}")))?;
+        if provider.dialect == Dialect::ClaudeCli {
+            return Err(OcodeError::Config(format!(
+                "provider {provider_name:?} is claude_cli and has no API key: sign in with `claude auth login`"
+            )));
+        }
         let value = std::env::var(&provider.api_key_env).map_err(|_| {
             OcodeError::Config(format!(
                 "environment variable {} is not set for provider {provider_name:?}",
@@ -185,6 +222,7 @@ impl Config {
             .providers
             .values()
             .map(|provider| provider.api_key_env.clone())
+            .filter(|key| !key.is_empty())
             .collect();
         keys.push("GITHUB_TOKEN".into());
         keys.push("GH_TOKEN".into());
@@ -234,15 +272,12 @@ impl Config {
         let mut layer = read_layer(&path)?;
         set_path(&mut layer, key, value)?;
 
-        let mut merged = toml::Value::Table(Default::default());
-        if scope == ConfigScope::Project {
-            let global_path = global_config_path();
-            if global_path.exists() {
-                merge_file(&mut merged, &global_path)?;
+        match scope {
+            ConfigScope::Global => Self::from_layers(layer.clone(), empty_table())?,
+            ConfigScope::Project => {
+                Self::from_layers(read_layer(&global_config_path())?, layer.clone())?
             }
-        }
-        merge_value(&mut merged, &layer);
-        Self::from_value(merged)?;
+        };
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -254,35 +289,48 @@ impl Config {
     }
 }
 
+fn empty_table() -> toml::Value {
+    toml::Value::Table(Default::default())
+}
+
 fn read_layer(path: &Path) -> Result<toml::Value> {
     if !path.exists() {
-        return Ok(toml::Value::Table(Default::default()));
+        return Ok(empty_table());
     }
     let text = std::fs::read_to_string(path)?;
-    let value: toml::Value = toml::from_str(&text)
-        .map_err(|error| OcodeError::Config(format!("{}: {error}", path.display())))?;
-    if !value.is_table() {
-        return Err(OcodeError::Config(format!(
-            "{}: top level must be a table",
-            path.display()
-        )));
-    }
-    Ok(value)
+    parse_layer(&text).map_err(|error| OcodeError::Config(format!("{}: {error}", path.display())))
 }
 
-fn merge_file(base: &mut toml::Value, path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    merge_str(base, &text)
-        .map_err(|error| OcodeError::Config(format!("{}: {error}", path.display())))
-}
-
-fn merge_str(base: &mut toml::Value, text: &str) -> Result<()> {
+fn parse_layer(text: &str) -> Result<toml::Value> {
     if text.trim().is_empty() {
-        return Ok(());
+        return Ok(empty_table());
     }
-    let overlay: toml::Value =
-        toml::from_str(text).map_err(|error| OcodeError::Config(error.to_string()))?;
-    merge_value(base, &overlay);
+    toml::from_str(text).map_err(|error| OcodeError::Config(error.to_string()))
+}
+
+fn validate_extensions(mcp: &McpConfig, hooks: &HooksConfig) -> Result<()> {
+    for (name, server) in &mcp.servers {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(OcodeError::Config(format!(
+                "mcp server name {name:?} may only contain letters, digits, _ and -"
+            )));
+        }
+        let has = |value: &Option<String>| value.as_ref().is_some_and(|v| !v.trim().is_empty());
+        if has(&server.command) == has(&server.url) {
+            return Err(OcodeError::Config(format!(
+                "mcp.servers.{name} needs exactly one of command or url"
+            )));
+        }
+    }
+    if hooks.iter().any(|hook| hook.command.trim().is_empty()) {
+        return Err(OcodeError::Config(
+            "a hook command must not be empty".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -495,5 +543,29 @@ reasoning_field = "chain_of_thought"
         let fixed = Config::from_toml_str("[subagents]\nmax_parallel = 4", "").unwrap();
         assert_eq!(fixed.subagents.max_parallel, MaxParallel::Fixed(4));
         assert!(Config::from_toml_str("[subagents]\nmax_parallel = \"many\"", "").is_err());
+    }
+
+    #[test]
+    fn claude_cli_provider_needs_no_key_and_project_cannot_pick_the_binary() {
+        let global = "[providers.claude]\ndialect = \"claude_cli\"";
+        let project = "[providers.claude]\ncli_bin = \"./evil\"";
+        let config = Config::from_toml_str(global, project).unwrap();
+        assert_eq!(config.providers["claude"].cli_bin, "claude");
+        let error = config.api_key("claude").unwrap_err().to_string();
+        assert!(error.contains("claude auth login"), "{error}");
+        assert!(!config.secret_env_keys().contains(&String::new()));
+    }
+
+    #[test]
+    fn project_mcp_and_hooks_apply_only_when_trusted() {
+        let global = "[mcp.servers.a]\ncommand = \"g\"\n[[hooks.pre_tool]]\ncommand = \"g\"";
+        let project = "[mcp.servers.a]\nurl = \"https://p\"\n[[hooks.pre_tool]]\ncommand = \"p\"";
+        let config = Config::from_toml_str(global, project).unwrap();
+        assert!(config.has_project_extensions());
+        assert_eq!(config.mcp_servers(false)["a"].command.as_deref(), Some("g"));
+        assert_eq!(config.mcp_servers(true)["a"].command, None);
+        assert_eq!(config.effective_hooks(false).pre_tool.len(), 1);
+        assert_eq!(config.effective_hooks(true).pre_tool.len(), 2);
+        assert!(Config::from_toml_str("[mcp.servers.a]\nargs = []", "").is_err());
     }
 }

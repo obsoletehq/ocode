@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use ocode_core::{PolicyMode, PonytailMode, Pricing, WorkflowMode, WriteMode};
+use ocode_core::{Effort, PolicyMode, PonytailMode, Pricing, WorkflowMode, WriteMode};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -20,6 +20,8 @@ pub enum Dialect {
     #[default]
     Openai,
     Anthropic,
+    /// The user's installed `claude` binary, signed in with their plan.
+    ClaudeCli,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -136,6 +138,14 @@ pub struct Config {
     pub roles: BTreeMap<String, RoleConfig>,
     pub web: WebConfig,
     pub computer_use: ComputerUseConfig,
+    pub mcp: McpConfig,
+    pub hooks: HooksConfig,
+    /// MCP servers from the project file. Untrusted: use [`Config::mcp_servers`].
+    #[serde(skip)]
+    pub project_mcp: McpConfig,
+    /// Hooks from the project file. Untrusted: use [`Config::effective_hooks`].
+    #[serde(skip)]
+    pub project_hooks: HooksConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +175,9 @@ pub struct RuntimeConfig {
     pub sessions_db: String,
     pub compaction_trigger_ratio: f64,
     pub compaction_keep_recent_turns: usize,
+    pub auto_compact: bool,
+    /// Tokens that start auto-compaction; 0 means `compaction_trigger_ratio` of the window.
+    pub auto_compact_tokens: u64,
 }
 
 impl Default for RuntimeConfig {
@@ -179,6 +192,8 @@ impl Default for RuntimeConfig {
             branch_prefix: "ocode/".into(),
             sessions_db: "auto".into(),
             compaction_trigger_ratio: 0.78,
+            auto_compact: true,
+            auto_compact_tokens: 0,
             compaction_keep_recent_turns: 4,
         }
     }
@@ -386,6 +401,8 @@ pub struct ProviderConfig {
     pub stream_include_usage: bool,
     pub reasoning_field: Option<String>,
     pub pricing: Pricing,
+    /// Binary started by `claude_cli` providers. Only the global config may set it.
+    pub cli_bin: String,
 }
 
 impl Default for ProviderConfig {
@@ -401,6 +418,7 @@ impl Default for ProviderConfig {
             stream_include_usage: false,
             reasoning_field: None,
             pricing: Pricing::default(),
+            cli_bin: "claude".into(),
         }
     }
 }
@@ -413,6 +431,10 @@ pub struct RoleConfig {
     pub context_window: u32,
     pub temperature: Option<f32>,
     pub max_tokens: u32,
+    /// `None` means not configured: nothing about thinking is forced on the provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    pub show_thinking: bool,
 }
 
 impl Default for RoleConfig {
@@ -423,6 +445,8 @@ impl Default for RoleConfig {
             context_window: 200_000,
             temperature: None,
             max_tokens: 4096,
+            effort: None,
+            show_thinking: true,
         }
     }
 }
@@ -507,7 +531,111 @@ impl Default for ComputerUseConfig {
     }
 }
 
+/// One MCP server: `command` for stdio or `url` for streamable HTTP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub enabled: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpConfig {
+    pub servers: BTreeMap<String, McpServerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookConfig {
+    /// Wildcard over the tool name; ignored by `session_start` and `stop`.
+    pub matcher: String,
+    pub command: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        Self {
+            matcher: "*".into(),
+            command: String::new(),
+            timeout_ms: 60_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub pre_tool: Vec<HookConfig>,
+    pub post_tool: Vec<HookConfig>,
+    pub session_start: Vec<HookConfig>,
+    pub stop: Vec<HookConfig>,
+}
+
+impl HooksConfig {
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &HookConfig> {
+        self.pre_tool
+            .iter()
+            .chain(&self.post_tool)
+            .chain(&self.session_start)
+            .chain(&self.stop)
+    }
+}
+
 impl Config {
+    /// Global MCP servers, plus the project's when the project is trusted
+    /// (see [`crate::trust`]). A trusted project entry replaces a global one of the same name.
+    pub fn mcp_servers(&self, trusted: bool) -> BTreeMap<String, McpServerConfig> {
+        let mut servers = self.mcp.servers.clone();
+        if trusted {
+            servers.extend(self.project_mcp.servers.clone());
+        }
+        servers
+    }
+
+    /// Global hooks, followed by the project's when the project is trusted.
+    pub fn effective_hooks(&self, trusted: bool) -> HooksConfig {
+        let mut hooks = self.hooks.clone();
+        if trusted {
+            let project = &self.project_hooks;
+            hooks.pre_tool.extend(project.pre_tool.iter().cloned());
+            hooks.post_tool.extend(project.post_tool.iter().cloned());
+            hooks
+                .session_start
+                .extend(project.session_start.iter().cloned());
+            hooks.stop.extend(project.stop.iter().cloned());
+        }
+        hooks
+    }
+
+    pub fn has_project_extensions(&self) -> bool {
+        !self.project_mcp.servers.is_empty() || !self.project_hooks.is_empty()
+    }
+
     pub fn resolve_project_path(
         &self,
         configured: &str,
