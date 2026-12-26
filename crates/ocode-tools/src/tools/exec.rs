@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use ocode_core::{Result, ToolCall, ToolResult, ToolSpec};
-use ocode_exec::{ExecOutput, ExecRequest};
+use ocode_exec::{ExecOutput, ExecRequest, OutputSink};
 use serde_json::json;
 
 use super::{
@@ -67,7 +69,11 @@ impl Tool for ExecCmdTool {
             raw,
             use_rtk: !raw,
         };
-        match ctx.executor.run(request, None).await {
+        let live = ctx.output.clone().map(|output| {
+            let call_id = call.id.clone();
+            Arc::new(move |chunk: &str| output(&call_id, chunk)) as OutputSink
+        });
+        match ctx.executor.run_streaming(request, None, live).await {
             Ok(output) => Ok(ToolResult::ok(call.id.clone(), format_output(&output))),
             Err(error) => Ok(error_result(call, error.to_string())),
         }
