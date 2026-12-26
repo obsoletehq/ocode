@@ -1582,3 +1582,26 @@ async fn run_nudges_the_model_when_it_claims_it_cannot_search() {
         "stdout: {stdout}"
     );
 }
+
+#[tokio::test]
+async fn serve_exits_after_a_shutdown_command() {
+    let project = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
+        .arg("--project")
+        .arg(project.path())
+        .arg("serve")
+        .env("OCODE_HOME", project.path().join("home"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"type\":\"shutdown\"}\n").await.unwrap();
+    // stdin stays open: the command itself must end the process.
+    let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .expect("serve kept running after shutdown")
+        .unwrap();
+    assert!(status.success());
+}

@@ -1004,6 +1004,8 @@ async fn serve(project_root: PathBuf) -> ocode_core::Result<()> {
         }
     }
 
+    // The manager holds the sink, which holds a sender: the writer ends once all are gone.
+    drop(manager);
     drop(sink);
     drop(tx);
     let _ = writer.await;
