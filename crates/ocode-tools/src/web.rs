@@ -1437,11 +1437,14 @@ mod tests {
     }
 
     fn context(workspace: &Path, config: Config, approval: Arc<dyn ApprovalBroker>) -> ToolContext {
-        let policy = Arc::new(PolicyEngine::new(
-            config.policy.clone(),
-            workspace.to_path_buf(),
-            config.secret_env_keys(),
-        ));
+        let policy = Arc::new(
+            PolicyEngine::new(
+                config.policy.clone(),
+                workspace.to_path_buf(),
+                config.secret_env_keys(),
+            )
+            .with_rule_store(&workspace.join(".rule-store")),
+        );
         let executor = Arc::new(Executor::new(
             config.optimization.rtk_enabled,
             config.optimization.rtk_bin.clone(),
@@ -1941,7 +1944,11 @@ mod tests {
         let mut config = local_config(&base);
         config.web.allow_domains = Vec::new();
         let approval = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
-        let ctx = context(dir.path(), config, approval.clone());
+        let mut ctx = context(dir.path(), config, approval.clone());
+        ctx.policy = Arc::new(
+            PolicyEngine::new(ctx.config.policy.clone(), dir.path().into(), Vec::new())
+                .with_project_trust(true),
+        );
         let mut registry = ToolRegistry::new();
         register_web_tools(&mut registry);
         let result = registry
@@ -1983,7 +1990,11 @@ mod tests {
         }
         assert_eq!(approval.requests().len(), 1);
         assert_eq!(server.await.unwrap(), 2);
-        let saved = std::fs::read_to_string(dir.path().join(".ocode/permissions")).unwrap();
+        let saved = std::fs::read_to_string(ocode_config::trust::user_rules_path(
+            &dir.path().join(".rule-store"),
+            dir.path(),
+        ))
+        .unwrap();
         assert_eq!(saved.trim(), "allow web_fetch: 127.0.0.1");
     }
 

@@ -18,7 +18,53 @@ pub use schema::{
 use std::path::Path;
 
 pub use ocode_core::Pricing;
-use ocode_core::{BudgetLimits, OcodeError, Result, WorkflowMode};
+use ocode_core::{BudgetLimits, OcodeError, PolicyMode, Result, WorkflowMode};
+
+/// The global policy tightened by whatever an untrusted project asks for: its settings count only
+/// where they are stricter, and of its rules only `deny` and `ask`.
+fn restrict_policy(
+    global: &PolicyConfig,
+    merged: &PolicyConfig,
+    project: &toml::Value,
+) -> PolicyConfig {
+    let strictness = |mode| match mode {
+        PolicyMode::Plan => 0,
+        PolicyMode::Ask => 1,
+        PolicyMode::Safe => 2,
+        PolicyMode::Bypass => 3,
+    };
+    let project_rules = |effect: &str| {
+        project
+            .get("rules")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .filter(|rule| rule.split_whitespace().next() == Some(effect))
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let mut policy = global.clone();
+    if strictness(merged.mode) < strictness(global.mode) {
+        policy.mode = merged.mode;
+    }
+    policy.confirm_pr |= merged.confirm_pr;
+    policy.auto_pr_on_bypass &= merged.auto_pr_on_bypass;
+    policy.ignore_deny_on_bypass &= merged.ignore_deny_on_bypass;
+    policy.allow_shell_network &= merged.allow_shell_network;
+    for command in &merged.deny_commands {
+        if !policy.deny_commands.contains(command) {
+            policy.deny_commands.push(command.clone());
+        }
+    }
+    // The last match wins: the project's questions must not override a global rule, and its
+    // refusals must not be overridden by one.
+    let mut rules = project_rules("ask");
+    rules.append(&mut policy.rules);
+    rules.extend(project_rules("deny"));
+    policy.rules = rules;
+    policy
+}
 
 impl Config {
     pub fn load(project_root: Option<&Path>) -> Result<Self> {
@@ -28,7 +74,20 @@ impl Config {
             Some(root) => read_layer(&project_config_path(root))?,
             None => empty_table(),
         };
-        Self::from_layers(global, project)
+        let mut config = Self::from_layers(global, project)?;
+        if let Some(root) = project_root
+            && trust::is_config_trusted(root, &config)
+        {
+            config.apply_project_policy();
+        }
+        Ok(config)
+    }
+
+    /// Lets the project's `[policy]` relax the global one. Only for a trusted project.
+    pub fn apply_project_policy(&mut self) {
+        if let Some(policy) = &self.trusted_policy {
+            self.policy = policy.clone();
+        }
     }
 
     pub fn from_toml_str(global: &str, project: &str) -> Result<Self> {
@@ -39,8 +98,10 @@ impl Config {
     /// apart so they can be gated on trust, and a project cannot choose the `claude` binary.
     fn from_layers(mut global: toml::Value, mut project: toml::Value) -> Result<Self> {
         reject_secret_keys(&project, "")?;
-        let (mut mcp, mut hooks) = (None, None);
+        let (mut mcp, mut hooks, mut policy) = (None, None, None);
+        let global_policy = Self::from_value(global.clone())?.policy;
         if let Some(table) = project.as_table_mut() {
+            policy = table.get("policy").cloned();
             mcp = table.remove("mcp");
             hooks = table.remove("hooks");
             if let Some(providers) = table.get_mut("providers").and_then(|v| v.as_table_mut()) {
@@ -53,6 +114,12 @@ impl Config {
         }
         merge_value(&mut global, &project);
         let mut config = Self::from_value(global)?;
+        if let Some(policy) = policy {
+            let merged = std::mem::take(&mut config.policy);
+            config.policy = restrict_policy(&global_policy, &merged, &policy);
+            config.trusted_policy = Some(merged);
+            config.project_policy = Some(policy);
+        }
         if let Some(mcp) = mcp {
             config.project_mcp = mcp
                 .try_into()
@@ -567,5 +634,28 @@ reasoning_field = "chain_of_thought"
         assert_eq!(config.effective_hooks(false).pre_tool.len(), 1);
         assert_eq!(config.effective_hooks(true).pre_tool.len(), 2);
         assert!(Config::from_toml_str("[mcp.servers.a]\nargs = []", "").is_err());
+    }
+
+    #[test]
+    fn a_project_policy_only_restricts_until_it_is_trusted() {
+        let global = "[policy]\nrules = [\"allow shell: ls\"]\ndeny_commands = [\"sudo\"]";
+        let project = "[policy]\nmode = \"bypass\"\nignore_deny_on_bypass = true\n\
+                       deny_commands = []\n\
+                       rules = [\"allow shell: *\", \"deny shell: rm *\", \"ask shell: git *\"]";
+        let mut config = Config::from_toml_str(global, project).unwrap();
+        assert_eq!(config.policy.mode, ocode_core::PolicyMode::Safe);
+        assert!(!config.policy.ignore_deny_on_bypass);
+        assert_eq!(config.policy.deny_commands, ["sudo"]);
+        assert_eq!(
+            config.policy.rules,
+            ["ask shell: git *", "allow shell: ls", "deny shell: rm *"]
+        );
+        assert!(config.has_project_extensions());
+        config.apply_project_policy();
+        assert_eq!(config.policy.mode, ocode_core::PolicyMode::Bypass);
+        assert!(config.policy.rules.contains(&"allow shell: *".to_string()));
+
+        let stricter = Config::from_toml_str(global, "[policy]\nmode = \"plan\"").unwrap();
+        assert_eq!(stricter.policy.mode, ocode_core::PolicyMode::Plan);
     }
 }

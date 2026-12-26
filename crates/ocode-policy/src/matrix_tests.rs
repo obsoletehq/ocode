@@ -34,6 +34,7 @@ fn engine_with(root: &Path, mode: PolicyMode, rules: &[&str]) -> PolicyEngine {
         ..PolicyConfig::default()
     };
     PolicyEngine::new(config, root.to_path_buf(), Vec::new())
+        .with_rule_store(&root.with_extension("rules"))
 }
 
 fn kind(decision: &PolicyDecision) -> &'static str {

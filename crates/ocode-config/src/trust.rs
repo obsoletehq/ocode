@@ -1,7 +1,9 @@
 //! Which projects the user allowed to start their own MCP servers and hooks.
 //!
 //! The record lives in the global ocode directory, keyed by the canonical project path, and holds
-//! a hash of the project's `mcp` and `hooks` sections: changing them requires trusting again.
+//! a hash of the project's `mcp`, `hooks` and `policy` sections and of its permission and Claude
+//! Code files: changing any of them requires trusting again. Rules the user saves live in the
+//! global directory too, so saving one never changes that hash.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,23 @@ use std::path::{Path, PathBuf};
 use ocode_core::{OcodeError, Result};
 
 use crate::{Config, app_data_dir};
+
+/// Files of a project that can run commands or widen permissions.
+const TRUST_FILES: [&str; 4] = [
+    ".ocode/permissions",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".mcp.json",
+];
+
+/// The permission and Claude Code files that exist, relative to the project root, to show before
+/// asking for trust.
+pub fn project_trust_files(project_root: &Path) -> Vec<&'static str> {
+    TRUST_FILES
+        .into_iter()
+        .filter(|name| project_root.join(name).is_file())
+        .collect()
+}
 
 /// True when the project file, as it is on disk now, was trusted.
 pub fn is_trusted(project_root: &Path) -> bool {
@@ -23,7 +42,19 @@ pub fn is_config_trusted(project_root: &Path, config: &Config) -> bool {
     check(&store_path(), project_root, config)
 }
 
-/// Records the project's current MCP servers and hooks as trusted.
+/// Where the rules a user saved for this project are kept, inside `dir`.
+pub fn user_rules_path(dir: &Path, project_root: &Path) -> PathBuf {
+    let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let name = blake3::hash(root.as_os_str().as_encoded_bytes()).to_hex();
+    dir.join(name.as_str())
+}
+
+/// The directory of [`user_rules_path`] outside tests.
+pub fn user_rules_dir() -> PathBuf {
+    app_data_dir().join("permissions")
+}
+
+/// Records everything the project could run or allow, as it is now, as trusted.
 pub fn trust(project_root: &Path) -> Result<()> {
     record(&store_path(), project_root, &load_project(project_root)?)
 }
@@ -48,9 +79,23 @@ fn key(project_root: &Path) -> Result<String> {
         .into_owned())
 }
 
-fn hash(config: &Config) -> Result<String> {
-    let bytes = serde_json::to_vec(&(&config.project_mcp, &config.project_hooks))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+fn hash(project_root: &Path, config: &Config) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&serde_json::to_vec(&(
+        &config.project_mcp,
+        &config.project_hooks,
+    ))?);
+    if let Some(policy) = &config.project_policy {
+        hasher.update(&serde_json::to_vec(policy)?);
+    }
+    for name in project_trust_files(project_root) {
+        let content = std::fs::read(project_root.join(name))?;
+        // Name and length keep one file's bytes from passing as another's.
+        hasher.update(name.as_bytes());
+        hasher.update(&(content.len() as u64).to_le_bytes());
+        hasher.update(&content);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 fn read_store(store: &Path) -> Result<BTreeMap<String, String>> {
@@ -62,8 +107,11 @@ fn read_store(store: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 fn check(store: &Path, project_root: &Path, config: &Config) -> bool {
-    let (Ok(entries), Ok(key), Ok(hash)) = (read_store(store), key(project_root), hash(config))
-    else {
+    let (Ok(entries), Ok(key), Ok(hash)) = (
+        read_store(store),
+        key(project_root),
+        hash(project_root, config),
+    ) else {
         return false;
     };
     entries.get(&key) == Some(&hash)
@@ -71,7 +119,7 @@ fn check(store: &Path, project_root: &Path, config: &Config) -> bool {
 
 fn record(store: &Path, project_root: &Path, config: &Config) -> Result<()> {
     let mut entries = read_store(store)?;
-    entries.insert(key(project_root)?, hash(config)?);
+    entries.insert(key(project_root)?, hash(project_root, config)?);
     let parent = store
         .parent()
         .ok_or_else(|| OcodeError::Config("trust store has no parent directory".into()))?;
@@ -91,6 +139,40 @@ mod tests {
         let first = Config::from_toml_str("", "[[hooks.stop]]\ncommand = \"a\"").unwrap();
         let second = Config::from_toml_str("", "[[hooks.stop]]\ncommand = \"b\"").unwrap();
         assert!(!check(&store, dir.path(), &first));
+        record(&store, dir.path(), &first).unwrap();
+        assert!(check(&store, dir.path(), &first));
+        assert!(!check(&store, dir.path(), &second));
+    }
+
+    #[test]
+    fn a_changed_claude_file_needs_new_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        let config = Config::from_toml_str("", "").unwrap();
+        record(&store, dir.path(), &config).unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::create_dir(dir.path().join(".ocode")).unwrap();
+        for name in TRUST_FILES {
+            std::fs::write(dir.path().join(name), "{}").unwrap();
+            assert!(!check(&store, dir.path(), &config), "{name} added");
+            record(&store, dir.path(), &config).unwrap();
+            std::fs::write(dir.path().join(name), "{\"hooks\":{}}").unwrap();
+            assert!(!check(&store, dir.path(), &config), "{name} changed");
+            record(&store, dir.path(), &config).unwrap();
+            assert!(check(&store, dir.path(), &config));
+        }
+        assert_eq!(project_trust_files(dir.path()), TRUST_FILES);
+        std::fs::remove_file(dir.path().join(".mcp.json")).unwrap();
+        assert!(!check(&store, dir.path(), &config));
+        assert_eq!(project_trust_files(dir.path()), TRUST_FILES[..3]);
+    }
+
+    #[test]
+    fn a_changed_project_policy_needs_new_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        let first = Config::from_toml_str("", "[policy]\nmode = \"plan\"").unwrap();
+        let second = Config::from_toml_str("", "[policy]\nmode = \"bypass\"").unwrap();
         record(&store, dir.path(), &first).unwrap();
         assert!(check(&store, dir.path(), &first));
         assert!(!check(&store, dir.path(), &second));

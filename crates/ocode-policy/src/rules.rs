@@ -161,18 +161,21 @@ pub fn parse_rules(text: &str) -> Vec<PermissionRule> {
 }
 
 pub fn load_rules(root: &Path) -> Vec<PermissionRule> {
-    std::fs::read_to_string(rules_path(root))
+    load_rules_file(&rules_path(root))
+}
+
+pub fn load_rules_file(path: &Path) -> Vec<PermissionRule> {
+    std::fs::read_to_string(path)
         .map(|text| parse_rules(&text))
         .unwrap_or_default()
 }
 
-pub fn append_rule(root: &Path, rule: &PermissionRule) -> Result<(), String> {
-    let path = rules_path(root);
+pub fn append_rule(path: &Path, rule: &PermissionRule) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let rendered = rule.render();
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
     if text.lines().any(|line| line.trim() == rendered) {
         return Ok(());
     }
@@ -181,7 +184,7 @@ pub fn append_rule(root: &Path, rule: &PermissionRule) -> Result<(), String> {
     }
     text.push_str(&rendered);
     text.push('\n');
-    std::fs::write(&path, text).map_err(|error| error.to_string())
+    std::fs::write(path, text).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

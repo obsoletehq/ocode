@@ -146,6 +146,12 @@ pub struct Config {
     /// Hooks from the project file. Untrusted: use [`Config::effective_hooks`].
     #[serde(skip)]
     pub project_hooks: HooksConfig,
+    /// The `[policy]` table of the project file, as written.
+    #[serde(skip)]
+    pub project_policy: Option<toml::Value>,
+    /// `policy` as it is once the project is trusted.
+    #[serde(skip)]
+    pub trusted_policy: Option<PolicyConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,7 +639,9 @@ impl Config {
     }
 
     pub fn has_project_extensions(&self) -> bool {
-        !self.project_mcp.servers.is_empty() || !self.project_hooks.is_empty()
+        !self.project_mcp.servers.is_empty()
+            || !self.project_hooks.is_empty()
+            || self.project_policy.is_some()
     }
 
     pub fn resolve_project_path(

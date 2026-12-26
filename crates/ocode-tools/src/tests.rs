@@ -93,6 +93,21 @@ impl TasteBridge for FakeTaste {
     }
 }
 
+fn saved_rules(workspace: &Path) -> String {
+    let store = workspace.join(".rule-store");
+    std::fs::read_to_string(ocode_config::trust::user_rules_path(&store, workspace)).unwrap()
+}
+
+/// The project's permission file may allow things only once the project is trusted.
+fn trust_project(ctx: &mut ToolContext) {
+    let policy = PolicyEngine::new(
+        ctx.config.policy.clone(),
+        ctx.workspace_root.clone(),
+        ctx.config.secret_env_keys(),
+    );
+    ctx.policy = Arc::new(policy.with_project_trust(true));
+}
+
 fn test_config() -> Config {
     let mut config = Config::default();
     config.optimization.rtk_enabled = false;
@@ -105,11 +120,14 @@ fn context(
     approval: Arc<dyn ApprovalBroker>,
     taste: Option<Arc<dyn TasteBridge>>,
 ) -> ToolContext {
-    let policy = Arc::new(PolicyEngine::new(
-        config.policy.clone(),
-        workspace.to_path_buf(),
-        config.secret_env_keys(),
-    ));
+    let policy = Arc::new(
+        PolicyEngine::new(
+            config.policy.clone(),
+            workspace.to_path_buf(),
+            config.secret_env_keys(),
+        )
+        .with_rule_store(&workspace.join(".rule-store")),
+    );
     let executor = Arc::new(Executor::new(
         config.optimization.rtk_enabled,
         config.optimization.rtk_bin.clone(),
@@ -1232,7 +1250,7 @@ async fn approve_always_persists_a_path_rule_and_skips_the_next_prompt() {
         .unwrap();
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(always.requests().len(), 1);
-    let saved = std::fs::read_to_string(workspace.path().join(".ocode/permissions")).unwrap();
+    let saved = saved_rules(workspace.path());
     let resolved = std::fs::canonicalize(&target).unwrap();
     assert_eq!(saved.trim(), format!("allow read: {}", resolved.display()));
     let again = registry()
@@ -1316,7 +1334,8 @@ async fn permission_rule_allow_runs_the_shell_command_without_asking() {
     )
     .unwrap();
     let approve = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
-    let ctx = context(dir.path(), test_config(), approve.clone(), None);
+    let mut ctx = context(dir.path(), test_config(), approve.clone(), None);
+    trust_project(&mut ctx);
     let result = registry()
         .execute(
             &call("shell", serde_json::json!({"cmd": "git push origin main"})),
