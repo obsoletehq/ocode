@@ -30,6 +30,7 @@ pub(crate) struct LaunchArgs<'a> {
     pub resume: Option<&'a str>,
     pub append_system_prompt: Option<&'a str>,
     pub disable_tools: bool,
+    pub trust_project_settings: bool,
     /// Lets a running session switch to bypass later.
     pub allow_bypass: bool,
 }
@@ -73,6 +74,11 @@ pub(crate) fn launch_args(launch: &LaunchArgs<'_>) -> Vec<String> {
     if launch.disable_tools {
         option("--tools", "");
         args.push("--strict-mcp-config".into());
+    }
+    if !launch.trust_project_settings {
+        // Also keeps out the project's `.mcp.json`, agents, skills and commands, while the
+        // user's own configuration still applies.
+        args.extend(["--setting-sources".into(), "user".into()]);
     }
     if launch.allow_bypass {
         args.push("--allow-dangerously-skip-permissions".into());
@@ -155,20 +161,27 @@ impl ToolPermission {
     pub(crate) fn answer(&self, decision: ApprovalDecision) -> Value {
         match decision {
             ApprovalDecision::Approve => self.allow(Vec::new()),
-            ApprovalDecision::ApproveAlways => self.allow(
-                self.suggestions
-                    .iter()
-                    .filter(|suggestion| {
-                        suggestion["type"] == "addRules" && suggestion["behavior"] == "allow"
-                    })
-                    .cloned()
-                    .collect(),
-            ),
+            ApprovalDecision::ApproveAlways => self.allow(self.session_rules()),
             ApprovalDecision::Deny => self.deny("The user denied this action."),
             ApprovalDecision::Timeout => {
                 self.deny("The approval request timed out, so the action was denied.")
             }
         }
+    }
+
+    /// The suggested allow rules, kept for this session only: saving them would write into the
+    /// repository's `.claude` settings, which an untrusted project ignores and a trusted one
+    /// would have to be trusted for again.
+    fn session_rules(&self) -> Vec<Value> {
+        self.suggestions
+            .iter()
+            .filter(|rule| rule["type"] == "addRules" && rule["behavior"] == "allow")
+            .map(|rule| {
+                let mut rule = rule.clone();
+                rule["destination"] = json!("session");
+                rule
+            })
+            .collect()
     }
 
     fn allow(&self, rules: Vec<Value>) -> Value {
@@ -439,6 +452,7 @@ mod tests {
             resume: None,
             append_system_prompt: None,
             disable_tools: false,
+            trust_project_settings: true,
             allow_bypass: true,
         }
     }
@@ -484,6 +498,17 @@ mod tests {
         assert_eq!(value_of(&off, "--thinking"), Some("disabled"));
         assert!(!off.contains(&"--effort".to_string()));
         assert!(!off.contains(&"--tools".to_string()));
+    }
+
+    #[test]
+    fn an_untrusted_project_contributes_no_settings() {
+        let trusted = launch_args(&launch(PolicyMode::Safe));
+        assert_eq!(value_of(&trusted, "--setting-sources"), None);
+        let untrusted = launch_args(&LaunchArgs {
+            trust_project_settings: false,
+            ..launch(PolicyMode::Safe)
+        });
+        assert_eq!(value_of(&untrusted, "--setting-sources"), Some("user"));
     }
 
     #[test]
