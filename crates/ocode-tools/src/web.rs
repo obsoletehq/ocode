@@ -432,6 +432,8 @@ impl WebClient {
     }
 }
 
+// Under this many extracted characters an HTML page is usually a partial
+// extraction or a JS shell, so auto spends a renderer on it instead.
 const MIN_RENDER_CHARS: usize = 6_000;
 const MIN_RENDERED_CHARS: usize = 500;
 
