@@ -17,7 +17,7 @@ Pre-release (`0.1.0`). The workspace builds and the protocol is at `v1`; expect 
 
 - Rust 1.85+ (edition 2024)
 - Linux: `mold` as the configured linker (see `.cargo/config.toml`), or override the target rustflags
-- Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, and `moli` for rendering JavaScript pages in `web_fetch`
+- Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, and `moli` or `blood-browser` for rendering JavaScript pages in `web_fetch`
 
 ## Build and test
 
