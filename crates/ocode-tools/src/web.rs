@@ -282,17 +282,85 @@ impl WebClient {
             WebRenderer::Auto => {}
         }
         let page = self.fetch_http(parsed, url, max_bytes).await;
-        match page {
-            Ok(page) if !needs_render(&page) => Ok(page),
-            Ok(page) => Ok(self
-                .render_externally(url, max_bytes, Some(page.clone()))
-                .await
-                .unwrap_or(page)),
-            Err(error) => self
-                .render_externally(url, max_bytes, None)
-                .await
-                .map_err(|_| error),
+        let (mut best, http_error) = match page {
+            Ok(page) if !needs_render(&page) => return Ok(page),
+            Ok(page) => (Some(page), None),
+            Err(error) => (None, Some(error)),
+        };
+        if let Ok(page) = self.fetch_with_curl(url, max_bytes).await {
+            let is_useful = page.markdown.trim().chars().count() >= MIN_RENDERED_CHARS
+                && best
+                    .as_ref()
+                    .is_none_or(|current| page.markdown.len() > current.markdown.len());
+            if is_useful {
+                best = Some(page);
+            }
         }
+        if let Some(page) = best
+            .as_ref()
+            .filter(|page| page.markdown.chars().count() >= MIN_RENDER_CHARS)
+        {
+            return Ok(page.clone());
+        }
+        match self.render_externally(url, max_bytes, best.clone()).await {
+            Ok(page) => Ok(page),
+            Err(_) => best.ok_or_else(|| {
+                http_error.unwrap_or_else(|| OcodeError::Tool(format!("no way to fetch {url}")))
+            }),
+        }
+    }
+
+    async fn fetch_with_curl(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
+        let mut command = tokio::process::Command::new(&self.config.curl_bin);
+        command
+            .arg("--impersonate")
+            .arg(&self.config.curl_profile)
+            .args(["--fail", "--silent", "--show-error", "--compressed"]);
+        if self.config.block_private_ips {
+            command.args(["--max-redirs", "0"]);
+        } else {
+            command.arg("--location");
+        }
+        let output = tokio::time::timeout(
+            Duration::from_millis(self.config.fetch_timeout_ms.max(1)),
+            command.arg(url).stdin(std::process::Stdio::null()).output(),
+        )
+        .await
+        .map_err(|_| {
+            OcodeError::Tool(format!("{} timed out fetching {url}", self.config.curl_bin))
+        })?
+        .map_err(|error| {
+            OcodeError::Tool(format!(
+                "{} could not fetch {url}: {error}",
+                self.config.curl_bin
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(OcodeError::Tool(format!(
+                "{} failed for {url}: {}",
+                self.config.curl_bin,
+                stderr.trim()
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let content_type = "";
+        let html = is_html_content(content_type, &text);
+        let (title, mut markdown) =
+            extract_page(&text, content_type, url, self.config.fetch_extractor)?;
+        let mut truncated = false;
+        if let Some(limit) = max_bytes {
+            let (capped, cut) = cap_text(&markdown, limit);
+            markdown = capped;
+            truncated = cut;
+        }
+        Ok(FetchedPage {
+            url: url.to_owned(),
+            title,
+            markdown,
+            truncated,
+            html,
+        })
     }
 
     async fn render_externally(
@@ -1434,6 +1502,7 @@ mod tests {
         config.web.renderer = WebRenderer::Http;
         config.web.moli_bin = "/nonexistent/moli-binary".into();
         config.web.blood_bin = "/nonexistent/blood-browser".into();
+        config.web.curl_bin = "/nonexistent/curl-impersonate".into();
         config.web.block_private_ips = false;
         config.web.searxng_url = base_url.to_owned();
         config.web.allow_domains = vec!["127.0.0.1".into()];
@@ -2009,6 +2078,41 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         script.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn auto_reads_through_curl_impersonation_when_http_is_blocked() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let curl = dir.path().join("fake-curl");
+        let body = "Storm warning for the mountains with heavy snow overnight. ".repeat(40);
+        std::fs::write(
+            &curl,
+            format!(
+                "#!/bin/sh\ncat <<'EOF'\n<html><head><title>Forecast</title></head><body><article><p>{body}</p></article></body></html>\nEOF\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.curl_bin = curl.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("Storm warning for the mountains"),
+            "{}",
+            page.markdown
+        );
+        assert_eq!(server.await.unwrap(), 1);
     }
 
     #[tokio::test]

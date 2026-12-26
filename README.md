@@ -17,7 +17,23 @@ Pre-release (`0.1.0`). The workspace builds and the protocol is at `v1`; expect 
 
 - Rust 1.85+ (edition 2024)
 - Linux: `mold` as the configured linker (see `.cargo/config.toml`), or override the target rustflags
-- Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, and `moli` or `blood-browser` for rendering JavaScript pages in `web_fetch`
+- Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, `curl-impersonate` for browser-fingerprinted HTTP in `web_fetch`, and `moli` or `blood-browser` for rendering JavaScript pages
+
+## Install
+
+From a checkout:
+
+```sh
+./install.sh
+```
+
+Or without a checkout:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/obsoletehq/ocode/main/install.sh | sh
+```
+
+The script detects macOS or Linux, installs Rust when missing, installs or updates `ocode` with `cargo install`, and installs the optional tools it knows how to fetch (`ripgrep`, `fd`, `jq`, `ast-grep`, `difftastic`, `gh`, `moli`, `blood-browser`, `curl-impersonate`). Set `OCODE_SKIP_OPTIONAL=1` to install only `ocode`.
 
 ## Build and test
 

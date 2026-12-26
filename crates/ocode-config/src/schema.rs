@@ -452,6 +452,8 @@ pub struct WebConfig {
     pub renderer: WebRenderer,
     pub moli_bin: String,
     pub blood_bin: String,
+    pub curl_bin: String,
+    pub curl_profile: String,
 }
 
 impl Default for WebConfig {
@@ -475,6 +477,8 @@ impl Default for WebConfig {
             renderer: WebRenderer::Auto,
             moli_bin: "moli".into(),
             blood_bin: "blood-browser".into(),
+            curl_bin: "curl-impersonate".into(),
+            curl_profile: "chrome145".into(),
         }
     }
 }
