@@ -114,7 +114,10 @@ impl Config {
                     "providers.{name}.cli_bin must not be empty"
                 )));
             }
-            if !claude_cli && !is_env_var_name(&provider.api_key_env) {
+            if !claude_cli
+                && !provider.api_key_env.is_empty()
+                && !is_env_var_name(&provider.api_key_env)
+            {
                 return Err(OcodeError::Config(format!(
                     "providers.{name}.api_key_env must be an environment variable name, got {:?}",
                     provider.api_key_env
@@ -128,9 +131,10 @@ impl Config {
             if let Some(field) = &provider.reasoning_field
                 && field != "reasoning_content"
                 && field != "thinking"
+                && field != "reasoning"
             {
                 return Err(OcodeError::Config(format!(
-                    "providers.{name}.reasoning_field must be null, reasoning_content, or thinking"
+                    "providers.{name}.reasoning_field must be null, reasoning_content, reasoning, or thinking"
                 )));
             }
             if provider.pricing.input_per_1m_usd < 0.0 || provider.pricing.output_per_1m_usd < 0.0 {
@@ -201,6 +205,9 @@ impl Config {
             return Err(OcodeError::Config(format!(
                 "provider {provider_name:?} is claude_cli and has no API key: sign in with `claude auth login`"
             )));
+        }
+        if provider.api_key_env.is_empty() {
+            return Ok(String::new());
         }
         let value = std::env::var(&provider.api_key_env).map_err(|_| {
             OcodeError::Config(format!(
@@ -502,6 +509,24 @@ reasoning_field = "chain_of_thought"
 "#;
         let error = Config::from_toml_str(bad, "").unwrap_err().to_string();
         assert!(error.contains("reasoning_field"), "{error}");
+    }
+
+    #[test]
+    fn keyless_provider_and_reasoning_field_are_accepted() {
+        let toml = r#"
+[providers.local]
+dialect = "openai"
+base_url = "http://localhost:11434/v1"
+reasoning_field = "reasoning"
+"#;
+        let config = Config::from_toml_str(toml, "").unwrap();
+        assert_eq!(config.api_key("local").unwrap(), "");
+        let bad = toml.replace(
+            "reasoning_field",
+            "api_key_env = \"not a name\"\nreasoning_field",
+        );
+        let error = Config::from_toml_str(&bad, "").unwrap_err().to_string();
+        assert!(error.contains("api_key_env"), "{error}");
     }
 
     #[test]

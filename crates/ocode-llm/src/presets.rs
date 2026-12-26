@@ -51,7 +51,11 @@ pub fn presets() -> Vec<ProviderPreset> {
         preset(
             "openrouter",
             "OpenRouter",
-            openai_compatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+            ProviderConfig {
+                // Sent back so tool loops keep their reasoning.
+                reasoning_field: Some("reasoning".into()),
+                ..openai_compatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")
+            },
         ),
         preset(
             "gemini",
