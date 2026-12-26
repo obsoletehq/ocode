@@ -21,7 +21,7 @@ pub const KEEP_MIN_CHARS_FOR_TRUNCATION: usize = 2048;
 
 const MAX_MENU_NUDGES: u32 = 2;
 const MENU_NUDGE: &str = "Do not end your turn with a menu of options. The user already told you what they want. Decide yourself, act with tools, and finish the task.";
-const TOOLS_NUDGE: &str = "You have tools for this. Call web_search or web_fetch to look it up now instead of answering from memory, then report what you found.";
+const TOOLS_NUDGE: &str = "You have tools for this. Call web_search or web_fetch now instead of answering from memory. Missing context like the user's location can be fetched too, for example https://ipinfo.io/json, and weather or other live facts come from a search or an API. Do not ask the user for facts you can find. Answer briefly with what you found.";
 const REFUSAL_PHRASES: [&str; 11] = [
     "i don't have",
     "i do not have",
@@ -36,6 +36,15 @@ const REFUSAL_PHRASES: [&str; 11] = [
     "no internet access",
 ];
 const WEB_TOPICS: [&str; 6] = ["weather", "search", "web", "internet", "browse", "online"];
+
+fn emit_step_break(sink: &Arc<dyn EventSink>, task_id: TaskId, emit_deltas: bool) {
+    if emit_deltas {
+        sink.emit(Event::AgentDelta {
+            task_id,
+            text: "\n\n".to_owned(),
+        });
+    }
+}
 
 /// Detects a reply that claims it cannot check something online although web tools are available.
 pub fn claims_it_cannot_look_things_up(text: &str) -> bool {
@@ -302,6 +311,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
         if tool_calls.is_empty() {
             if !interactive && nudges < MAX_MENU_NUDGES && looks_like_decision_menu(&last_text) {
                 nudges += 1;
+                emit_step_break(sink, task_id.clone(), emit_deltas);
                 messages.push(Message::user(MENU_NUDGE));
                 continue;
             }
@@ -314,6 +324,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 && claims_it_cannot_look_things_up(&last_text)
             {
                 nudges += 1;
+                emit_step_break(sink, task_id.clone(), emit_deltas);
                 messages.push(Message::user(TOOLS_NUDGE));
                 continue;
             }
