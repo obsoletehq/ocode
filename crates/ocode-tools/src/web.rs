@@ -315,7 +315,10 @@ impl WebClient {
         command
             .arg("--impersonate")
             .arg(&self.config.curl_profile)
-            .args(["--fail", "--silent", "--show-error", "--compressed"]);
+            .args(["--fail", "--silent", "--show-error", "--compressed"])
+            .arg("--max-filesize")
+            .arg(self.config.fetch_max_bytes.to_string())
+            .args(["--write-out", "\n%{url_effective}"]);
         if self.config.block_private_ips {
             command.args(["--max-redirs", "0"]);
         } else {
@@ -343,11 +346,20 @@ impl WebClient {
                 stderr.trim()
             )));
         }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let raw = output.stdout;
+        let split = raw.iter().rposition(|byte| *byte == b'\n');
+        let (body, final_url) = match split {
+            Some(index) if raw[index + 1..].starts_with(b"http") => (
+                &raw[..index],
+                String::from_utf8_lossy(&raw[index + 1..]).trim().to_owned(),
+            ),
+            _ => (raw.as_slice(), url.to_owned()),
+        };
+        let text = String::from_utf8_lossy(body);
         let content_type = "";
         let html = is_html_content(content_type, &text);
         let (title, mut markdown) =
-            extract_page(&text, content_type, url, self.config.fetch_extractor)?;
+            extract_page(&text, content_type, &final_url, self.config.fetch_extractor)?;
         let mut truncated = false;
         if let Some(limit) = max_bytes {
             let (capped, cut) = cap_text(&markdown, limit);
@@ -355,7 +367,7 @@ impl WebClient {
             truncated = cut;
         }
         Ok(FetchedPage {
-            url: url.to_owned(),
+            url: final_url,
             title,
             markdown,
             truncated,

@@ -30,7 +30,7 @@ From a checkout:
 Or without a checkout:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/obsoletehq/ocode/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/obsoletehq/ocode/main/install.sh | bash
 ```
 
 The script detects macOS or Linux, installs Rust when missing, installs or updates `ocode` with `cargo install`, and installs the optional tools it knows how to fetch (`ripgrep`, `fd`, `jq`, `ast-grep`, `difftastic`, `gh`, `moli`, `blood-browser`, `curl-impersonate`). Set `OCODE_SKIP_OPTIONAL=1` to install only `ocode`.

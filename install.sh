@@ -65,9 +65,13 @@ install_rust() {
 }
 
 install_ocode() {
-  local here source_dir
-  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [ -f "$here/crates/ocode-cli/Cargo.toml" ]; then
+  local here source_path
+  source_path="${BASH_SOURCE[0]:-}"
+  here=""
+  if [ -n "$source_path" ]; then
+    here="$(cd "$(dirname "$source_path")" && pwd)"
+  fi
+  if [ -n "$here" ] && [ -f "$here/crates/ocode-cli/Cargo.toml" ]; then
     info "Installing ocode from $here"
     (cd "$here" && cargo install --locked --path crates/ocode-cli --force)
     return
@@ -80,7 +84,7 @@ install_ocode() {
 }
 
 install_curl_impersonate_linux() {
-  local arch_tag asset url tmp bin_dir
+  local arch_tag url tmp bin_file bin_dir
   case "$ARCH" in
     x86_64) arch_tag="x86_64-linux-gnu" ;;
     aarch64 | arm64) arch_tag="aarch64-linux-gnu" ;;
@@ -96,11 +100,13 @@ install_curl_impersonate_linux() {
   tmp="$(mktemp -d)"
   curl -fsSL "$url" -o "$tmp/curl-impersonate.tar.gz"
   tar -xzf "$tmp/curl-impersonate.tar.gz" -C "$tmp"
-  bin_dir="$(dirname "$(find "$tmp" -type f \( -name 'curl-impersonate' -o -name 'curl_chrome*' \) | head -1)")"
-  if [ -z "$bin_dir" ]; then
+  bin_file="$(find "$tmp" -type f \( -name 'curl-impersonate' -o -name 'curl_chrome*' \) | head -1)"
+  if [ -z "$bin_file" ]; then
     warn "curl-impersonate archive had no binaries"
+    rm -rf "$tmp"
     return
   fi
+  bin_dir="$(dirname "$bin_file")"
   cp "$bin_dir"/* "$BIN_DIR"/
   chmod +x "$BIN_DIR"/curl-impersonate "$BIN_DIR"/curl_* 2>/dev/null || true
   rm -rf "$tmp"
