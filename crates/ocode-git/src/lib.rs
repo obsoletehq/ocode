@@ -62,10 +62,10 @@ impl GitRepo {
 
     pub fn worktree_add(&self, path: &Path, branch: &str, base: Option<&str>) -> Result<()> {
         let path = self.resolve_path(path);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let mut args: Vec<&OsStr> = vec![
             OsStr::new("worktree"),

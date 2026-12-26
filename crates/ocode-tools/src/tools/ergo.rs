@@ -415,10 +415,10 @@ impl Tool for GrepTool {
                     continue;
                 }
             }
-            if let Ok(metadata) = entry.metadata() {
-                if metadata.len() > GREP_MAX_FILE_BYTES {
-                    continue;
-                }
+            if let Ok(metadata) = entry.metadata()
+                && metadata.len() > GREP_MAX_FILE_BYTES
+            {
+                continue;
             }
             let Ok(content) = fs::read_to_string(entry.path()) else {
                 continue;

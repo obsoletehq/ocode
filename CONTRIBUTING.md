@@ -4,7 +4,7 @@ ocode is a headless coding agent harness written in Rust. It runs locally, edits
 
 ## Before you start
 
-- Rust 1.85 or newer (the workspace uses edition 2024).
+- Rust 1.99 or newer (the workspace uses edition 2024); `rust-toolchain.toml` pins 1.100.1.
 - On Linux, install `mold`: `.cargo/config.toml` passes `-fuse-ld=mold` for both Linux targets. On macOS nothing extra is needed. Windows uses `rust-lld`.
 - Optional CLI tools that ocode detects and uses when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`.
 

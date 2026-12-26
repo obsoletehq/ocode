@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.99"
 
 [workspace.dependencies]
 ocode-core = { path = "crates/ocode-core" }

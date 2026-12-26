@@ -15,7 +15,7 @@ Pre-release (`0.1.0`). The workspace builds and the protocol is at `v1`; expect 
 
 ## Requirements
 
-- Rust 1.85+ (edition 2024)
+- Rust 1.99+ (edition 2024); `rust-toolchain.toml` pins 1.100.1
 - Linux: `mold` as the configured linker (see `.cargo/config.toml`), or override the target rustflags
 - Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, `curl-impersonate` for browser-fingerprinted HTTP in `web_fetch`, and `moli` or `blood-browser` for rendering JavaScript pages
 
