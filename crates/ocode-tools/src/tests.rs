@@ -1233,7 +1233,8 @@ async fn approve_always_persists_a_path_rule_and_skips_the_next_prompt() {
     assert!(!result.is_error, "{}", result.content);
     assert_eq!(always.requests().len(), 1);
     let saved = std::fs::read_to_string(workspace.path().join(".ocode/permissions")).unwrap();
-    assert_eq!(saved.trim(), format!("allow read: {}", target.display()));
+    let resolved = std::fs::canonicalize(&target).unwrap();
+    assert_eq!(saved.trim(), format!("allow read: {}", resolved.display()));
     let again = registry()
         .execute(&call("read", input), &ctx)
         .await
@@ -1328,5 +1329,183 @@ async fn permission_rule_allow_runs_the_shell_command_without_asking() {
         !result.content.contains("approval denied"),
         "{}",
         result.content
+    );
+}
+
+fn context_in(
+    workspace: &Path,
+    mode: ocode_core::PolicyMode,
+    approval: Arc<FakeApproval>,
+) -> ToolContext {
+    let mut config = test_config();
+    config.policy.mode = mode;
+    context(workspace, config, approval, None)
+}
+
+#[tokio::test]
+async fn bypass_runs_tools_without_ever_reaching_the_approval_broker() {
+    let workspace = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("note.txt");
+    std::fs::write(&target, "hello").unwrap();
+    std::fs::create_dir_all(workspace.path().join(".ocode")).unwrap();
+    std::fs::write(
+        workspace.path().join(".ocode/permissions"),
+        "ask *: *\nask shell: *\n",
+    )
+    .unwrap();
+    let refuse = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+    let ctx = context_in(
+        workspace.path(),
+        ocode_core::PolicyMode::Bypass,
+        refuse.clone(),
+    );
+    for (name, input) in [
+        ("read", serde_json::json!({"path": target.clone()})),
+        ("shell", serde_json::json!({"cmd": "rm -rf build"})),
+        (
+            "config_set",
+            serde_json::json!({"key": "runtime.max_steps_per_task", "value": 3, "scope": "project"}),
+        ),
+    ] {
+        let result = registry().execute(&call(name, input), &ctx).await.unwrap();
+        assert!(!result.is_error, "{name}: {}", result.content);
+    }
+    assert!(refuse.requests().is_empty());
+}
+
+#[cfg(feature = "computer-use")]
+#[tokio::test]
+async fn bypass_overrides_the_per_action_computer_use_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config();
+    config.computer_use.enabled = true;
+    config.computer_use.require_approval_per_action = true;
+    config.policy.mode = ocode_core::PolicyMode::Bypass;
+    let refuse = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+    let ctx = context(dir.path(), config, refuse.clone(), None);
+    let input = serde_json::json!({"action": "click", "target_or_coords": "ax-1"});
+    registry()
+        .execute(&call("ui_action", input.clone()), &ctx)
+        .await
+        .unwrap();
+    assert!(refuse.requests().is_empty());
+
+    ctx.policy.set_mode(ocode_core::PolicyMode::Plan);
+    let result = registry()
+        .execute(&call("ui_action", input), &ctx)
+        .await
+        .unwrap();
+    assert!(
+        result.content.contains("plan mode is active"),
+        "{}",
+        result.content
+    );
+}
+
+#[tokio::test]
+async fn changing_the_config_is_an_edit_in_every_mode() {
+    let input = serde_json::json!({"key": "policy.mode", "value": "bypass", "scope": "project"});
+    for (mode, asked) in [
+        (ocode_core::PolicyMode::Plan, 0),
+        (ocode_core::PolicyMode::Ask, 1),
+        (ocode_core::PolicyMode::Safe, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let refuse = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+        let ctx = context_in(dir.path(), mode, refuse.clone());
+        let result = registry()
+            .execute(&call("config_set", input.clone()), &ctx)
+            .await
+            .unwrap();
+        assert!(result.is_error, "{mode:?}");
+        assert_eq!(refuse.requests().len(), asked, "{mode:?}");
+        assert!(!dir.path().join(".ocode/config.toml").exists(), "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn plan_mode_refuses_mutating_commands_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let approve = Arc::new(FakeApproval::new(ApprovalDecision::Approve));
+    let ctx = context_in(dir.path(), ocode_core::PolicyMode::Plan, approve.clone());
+    let result = registry()
+        .execute(
+            &call("exec_cmd", serde_json::json!({"cmd": "touch marker"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.content.contains("plan mode is active"),
+        "{}",
+        result.content
+    );
+    assert!(!dir.path().join("marker").exists());
+    assert!(approve.requests().is_empty());
+}
+
+#[tokio::test]
+async fn approving_a_compound_command_always_does_not_save_a_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let always = Arc::new(FakeApproval::new(ApprovalDecision::ApproveAlways));
+    let ctx = context_in(dir.path(), ocode_core::PolicyMode::Ask, always.clone());
+    let input = serde_json::json!({"cmd": "touch a && touch b"});
+    for _ in 0..2 {
+        let result = registry()
+            .execute(&call("exec_cmd", input.clone()), &ctx)
+            .await
+            .unwrap();
+        assert!(!result.is_error, "{}", result.content);
+    }
+    assert_eq!(always.requests().len(), 2);
+    assert!(!dir.path().join(".ocode/permissions").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_paths_are_judged_from_the_command_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("top.txt"), "top").unwrap();
+    let refuse = Arc::new(FakeApproval::new(ApprovalDecision::Deny));
+    let ctx = context_in(dir.path(), ocode_core::PolicyMode::Safe, refuse.clone());
+    let result = registry()
+        .execute(
+            &call(
+                "exec_cmd",
+                serde_json::json!({"cmd": "cat ../top.txt", "cwd": "sub"}),
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert!(refuse.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_cmd_streams_output_under_its_call_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = default_context(dir.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    ctx.output = Some(Arc::new(move |call_id: &str, chunk: &str| {
+        sink.lock()
+            .unwrap()
+            .push((call_id.to_owned(), chunk.to_owned()));
+    }));
+    let result = registry()
+        .execute(
+            &call("exec_cmd", serde_json::json!({"cmd": "echo live"})),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("call-1".to_owned(), "live\n".to_owned())]
     );
 }

@@ -1,5 +1,17 @@
 //! Git worktrees, branch integration, diffs, and pull request creation.
 
+mod capture;
+mod checkpoint;
+mod cmd;
+mod diff;
+mod info;
+
+pub use checkpoint::{Checkpoint, RestoreReport, SkippedPath};
+pub use diff::{DiffBase, DiffLine, FileDiff, FileStatus, Hunk, LineKind, WorkspaceDiff};
+pub use info::{Operation, RepoInfo, repo_info};
+
+use cmd::{Git, git_error, os_path, stderr_message};
+
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -39,20 +51,20 @@ struct WorktreeEntry {
 }
 
 impl GitRepo {
+    /// Fails with a "not available" error outside a git work tree.
     pub fn open(path: &Path) -> Result<Self> {
         let output = run_git(path, ["rev-parse", "--show-toplevel"])?;
-        if !output.status.success() {
-            return Err(git_error(&output));
-        }
-        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if root.is_empty() {
+        let mut root = output.stdout.as_slice();
+        root = root.strip_suffix(b"\n").unwrap_or(root);
+        if !output.status.success() || root.is_empty() {
             return Err(OcodeError::Git(format!(
-                "{} is not inside a git repository",
-                path.display()
+                "not available: {} is not inside a git work tree ({})",
+                path.display(),
+                stderr_message(&output)
             )));
         }
         Ok(Self {
-            root: PathBuf::from(root),
+            root: os_path(root),
         })
     }
 
@@ -61,6 +73,11 @@ impl GitRepo {
     }
 
     pub fn worktree_add(&self, path: &Path, branch: &str, base: Option<&str>) -> Result<()> {
+        let git = Git::new(&self.root)?;
+        git.require_branch_name(branch)?;
+        if let Some(base) = base {
+            git.require_commit(base)?;
+        }
         let path = self.resolve_path(path);
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -111,55 +128,17 @@ impl GitRepo {
         Ok(Some(sha.trim().to_string()))
     }
 
-    pub fn snapshot(&self) -> Result<Option<String>> {
-        let head = run_git(&self.root, ["rev-parse", "--verify", "HEAD"])?;
-        if !head.status.success() {
-            return Ok(None);
-        }
-        let index = std::env::temp_dir().join(format!(
-            "ocode-snapshot-{}-{}.index",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default()
-        ));
-        for args in [
-            vec!["read-tree", "HEAD"],
-            vec!["add", "-A"],
-            vec!["write-tree"],
-        ] {
-            let output = git_command(&self.root)
-                .env("GIT_INDEX_FILE", &index)
-                .args(&args)
-                .output()?;
-            if !output.status.success() {
-                let _ = std::fs::remove_file(&index);
-                return Err(git_error(&output));
-            }
-            if args[0] == "write-tree" {
-                let _ = std::fs::remove_file(&index);
-                let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                return Ok(if sha.is_empty() { None } else { Some(sha) });
-            }
-        }
-        let _ = std::fs::remove_file(&index);
-        Ok(None)
-    }
-
-    pub fn restore_snapshot(&self, tree: &str) -> Result<()> {
-        run_git_checked(&self.root, ["checkout", tree, "--", "."]).map(|_| ())
-    }
-
     pub fn changed_files(&self, worktree: &Path, base: &str) -> Result<Vec<String>> {
         let worktree = self.resolve_path(worktree);
+        Git::new(&worktree)?.require_commit(base)?;
         let range = format!("{base}...HEAD");
-        let output = run_git_checked(&worktree, ["diff", "--name-only", &range])?;
+        let output = run_git_checked(&worktree, ["diff", "--name-only", &range, "--"])?;
         Ok(parse_lines(&output))
     }
 
     pub fn diff(&self, worktree: &Path, base: &str, use_difft: bool) -> Result<String> {
         let worktree = self.resolve_path(worktree);
+        Git::new(&worktree)?.require_commit(base)?;
         let range = format!("{base}...HEAD");
         if use_difft
             && difft_available()
@@ -167,7 +146,10 @@ impl GitRepo {
         {
             return Ok(text);
         }
-        run_git_checked(&worktree, ["diff", &range])
+        run_git_checked(
+            &worktree,
+            ["diff", "--no-ext-diff", "--no-textconv", &range, "--"],
+        )
     }
 
     /// Merged reports the integration branch tip; Conflict reports the branch that collided.
@@ -177,14 +159,23 @@ impl GitRepo {
         branches: &[String],
         base: &str,
     ) -> Result<MergeOutcome> {
+        let git = Git::new(&self.root)?;
+        git.require_branch_name(integration_branch)?;
+        git.require_commit(base)?;
+        for branch in branches {
+            git.require_commit(branch)?;
+        }
         self.ensure_clean_root()?;
-        run_git_checked(&self.root, ["checkout", "-B", integration_branch, base])?;
+        run_git_checked(
+            &self.root,
+            ["checkout", "-B", integration_branch, base, "--"],
+        )?;
         let mut integrated_files: BTreeSet<String> = BTreeSet::new();
         for branch in branches {
             let range = format!("{base}...{branch}");
             let changed = parse_lines(&run_git_checked(
                 &self.root,
-                ["diff", "--name-only", &range],
+                ["diff", "--name-only", &range, "--"],
             )?);
             let overlap: Vec<String> = changed
                 .iter()
@@ -362,7 +353,9 @@ impl GitRepo {
     }
 
     fn conflict_hunks(&self, files: &[String], base: &str, branch: &str) -> Result<String> {
-        let mut args: Vec<&OsStr> = vec![OsStr::new("diff"), OsStr::new("--")];
+        let plain = ["diff", "--no-ext-diff", "--no-textconv"].map(OsStr::new);
+        let mut args: Vec<&OsStr> = plain.to_vec();
+        args.push(OsStr::new("--"));
         args.extend(files.iter().map(|file| OsStr::new(file.as_str())));
         let combined = run_git(&self.root, args)?;
         if combined.status.success() {
@@ -372,11 +365,8 @@ impl GitRepo {
             }
         }
         let range = format!("{base}...{branch}");
-        let mut args: Vec<&OsStr> = vec![
-            OsStr::new("diff"),
-            OsStr::new(range.as_str()),
-            OsStr::new("--"),
-        ];
+        let mut args: Vec<&OsStr> = plain.to_vec();
+        args.extend([OsStr::new(range.as_str()), OsStr::new("--")]);
         args.extend(files.iter().map(|file| OsStr::new(file.as_str())));
         run_git_checked(&self.root, args)
     }
@@ -455,8 +445,17 @@ fn command_available(program: &str) -> bool {
 
 fn run_external_diff(worktree: &Path, range: &str, program: &str) -> Result<Option<String>> {
     let external = format!("diff.external={program}");
-    let output = git_command(worktree)
-        .args(["-c", &external, "diff", range])
+    let output = Git::with_diff_program(worktree, Some(program))?
+        .command()
+        .args([
+            "-c",
+            &external,
+            "diff",
+            "--ext-diff",
+            "--no-textconv",
+            range,
+            "--",
+        ])
         .env("DFT_COLOR", "never")
         .output()?;
     if output.status.success() {
@@ -466,22 +465,12 @@ fn run_external_diff(worktree: &Path, range: &str, program: &str) -> Result<Opti
     }
 }
 
-fn git_command(cwd: &Path) -> Command {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(cwd)
-        .args(["-c", "core.quotepath=false"])
-        .env("GIT_TERMINAL_PROMPT", "0");
-    command
-}
-
 fn run_git<I, S>(cwd: &Path, args: I) -> Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    Ok(git_command(cwd).args(args).output()?)
+    Git::new(cwd)?.output(args)
 }
 
 fn run_git_checked<I, S>(cwd: &Path, args: I) -> Result<String>
@@ -489,25 +478,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = run_git(cwd, args)?;
-    if !output.status.success() {
-        return Err(git_error(&output));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn git_error(output: &Output) -> OcodeError {
-    OcodeError::Git(stderr_message(output))
-}
-
-fn stderr_message(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let message = stderr.trim();
-    if message.is_empty() {
-        format!("command exited with {}", output.status)
-    } else {
-        message.to_string()
-    }
+    Git::new(cwd)?.text(args)
 }
 
 fn merge_error(output: &Output, overlap: &[String]) -> OcodeError {
@@ -558,6 +529,8 @@ mod tests {
         let output = Command::new("git")
             .arg("-C")
             .arg(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
             .args(args)
             .output()
@@ -1311,3 +1284,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod workspace_tests;

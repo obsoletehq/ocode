@@ -1588,11 +1588,14 @@ name = "ocode-claude"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "ocode-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1683,10 +1686,18 @@ dependencies = [
 name = "ocode-mcp"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "blake3",
+ "futures-util",
  "ocode-config",
  "ocode-core",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1740,9 +1751,30 @@ dependencies = [
 name = "ocode-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "blake3",
+ "futures-util",
+ "getrandom 0.3.4",
+ "ignore",
+ "ocode-claude",
+ "ocode-config",
  "ocode-core",
+ "ocode-git",
+ "ocode-llm",
+ "ocode-protocol",
+ "ocode-runtime",
+ "ocode-tools",
+ "reqwest",
+ "rusqlite",
  "rust-embed",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml",
 ]
 
 [[package]]
