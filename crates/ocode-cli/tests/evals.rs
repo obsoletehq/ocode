@@ -581,6 +581,7 @@ async fn serve_protocol_drives_task_and_replays_session() {
         .arg(dir.path())
         .arg("serve")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -679,6 +680,7 @@ async fn chat_keeps_context_between_turns() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -728,6 +730,7 @@ async fn run_command_shows_prefixed_tool_line_and_prints_answer_once() {
         .arg(dir.path())
         .args(["run", "create hello.txt"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -746,7 +749,7 @@ async fn run_command_shows_prefixed_tool_line_and_prints_answer_once() {
 async fn run_command_truncates_long_command_with_ellipsis() {
     test_key();
     let long_command = format!("echo {}", "a".repeat(200));
-    let expected_prefix = format!("{}...", &long_command[..80]);
+    let expected_prefix = format!("⊹ Run {}", &long_command[..60]);
     let command_for_reply = long_command.clone();
     let mock = MockServer::start(move |request, counts| {
         let model = request["model"].as_str().unwrap_or("");
@@ -778,6 +781,7 @@ async fn run_command_truncates_long_command_with_ellipsis() {
         .arg(dir.path())
         .args(["run", "run a long command"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -788,7 +792,9 @@ async fn run_command_truncates_long_command_with_ellipsis() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains(&format!("⊹ Executing \"{expected_prefix}\"")),
+        stdout.contains(&expected_prefix)
+            && stdout.contains('…')
+            && !stdout.contains(&long_command),
         "stdout was: {stdout}"
     );
 }
@@ -826,6 +832,7 @@ async fn chat_formats_tool_calls_with_prefix() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -883,6 +890,7 @@ async fn agent_nudges_past_decision_menu_instead_of_stopping() {
         .arg(dir.path())
         .args(["run", "just do it"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -970,6 +978,7 @@ async fn chat_pauses_on_question_without_running_tools() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1032,6 +1041,7 @@ async fn chat_sessions_persist_and_resume() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1059,6 +1069,7 @@ async fn chat_sessions_persist_and_resume() {
         .arg(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1074,6 +1085,7 @@ async fn chat_sessions_persist_and_resume() {
         .arg(dir.path())
         .args(["chat", "--resume", &session_id])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1122,6 +1134,7 @@ async fn plan_profile_blocks_edits_and_agents_md_is_injected() {
         .arg(dir.path())
         .args(["run", "--agent", "plan", "write hello.txt"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1180,6 +1193,7 @@ async fn skill_tool_loads_skill_markdown() {
         .arg(dir.path())
         .args(["run", "use the demo skill"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1231,6 +1245,7 @@ async fn project_permission_rules_deny_one_shell_command_and_allow_the_other() {
         .arg(dir.path())
         .args(["run", "run two commands"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1298,6 +1313,7 @@ async fn chat_undo_restores_the_working_tree_before_the_turn() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1350,6 +1366,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .arg(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1376,6 +1393,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .arg(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1390,6 +1408,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .arg(dir.path())
         .args(["run", "--session", &session_id, "what word did I say?"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1410,6 +1429,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .arg(dir.path())
         .args(["session", "rename", &session_id, "pineapple talk"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1423,6 +1443,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .arg(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1470,6 +1491,7 @@ async fn background_subagent_reports_back_into_the_conversation() {
         .arg(dir.path())
         .args(["run", "delegate the side job"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1506,6 +1528,7 @@ async fn run_writes_an_event_journal_for_each_task() {
         .arg(dir.path())
         .args(["run", "say hello"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();
@@ -1560,6 +1583,7 @@ async fn run_nudges_the_model_when_it_claims_it_cannot_search() {
         .arg(dir.path())
         .args(["run", "weather by my ip"])
         .env("OCODE_TEST_API_KEY", "test-key")
+        .env("OCODE_HOME", dir.path().join("home"))
         .output()
         .await
         .unwrap();

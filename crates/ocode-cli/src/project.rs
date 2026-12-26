@@ -1,0 +1,211 @@
+//! `ocode trust` and `ocode mcp list`: what a project wants to run.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
+
+use ocode_config::{Config, McpServerConfig, trust};
+use ocode_core::OcodeError;
+use serde_json::json;
+
+use crate::Failure;
+use crate::ui::one_line;
+
+/// Credentials can hide in the userinfo or query of a URL.
+pub fn redact_url(url: &str) -> String {
+    let base = url.split(['?', '#']).next().unwrap_or("");
+    match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{scheme}://{host}{path}")
+        }
+        None => base.to_owned(),
+    }
+}
+
+/// How a server starts, with secret values left out.
+fn launch(server: &McpServerConfig) -> String {
+    if let Some(url) = &server.url {
+        return one_line(&redact_url(url));
+    }
+    let mut parts: Vec<String> = server.env.keys().map(|key| format!("{key}=…")).collect();
+    parts.extend(server.command.clone());
+    parts.extend(server.args.iter().cloned());
+    one_line(&parts.join(" "))
+}
+
+/// Everything the project file would run.
+pub fn describe_extensions(config: &Config) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, server) in &config.project_mcp.servers {
+        let disabled = if server.enabled { "" } else { " (disabled)" };
+        lines.push(format!("MCP server {name}{disabled}: {}", launch(server)));
+    }
+    let hooks = &config.project_hooks;
+    for (event, list) in [
+        ("pre_tool", &hooks.pre_tool),
+        ("post_tool", &hooks.post_tool),
+        ("session_start", &hooks.session_start),
+        ("stop", &hooks.stop),
+    ] {
+        for hook in list {
+            lines.push(format!(
+                "hook {event} on {}: {}",
+                one_line(&hook.matcher),
+                one_line(&hook.command)
+            ));
+        }
+    }
+    lines
+}
+
+pub fn trust_project(root: &Path, yes: bool) -> Result<(), Failure> {
+    let config = Config::load(Some(root))?;
+    if !config.has_project_extensions() {
+        println!("this project configures no MCP servers or hooks; nothing to trust");
+        return Ok(());
+    }
+    println!("{} would run:", root.display());
+    for line in describe_extensions(&config) {
+        println!("  {line}");
+    }
+    if trust::is_config_trusted(root, &config) {
+        println!("already trusted");
+        return Ok(());
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(Failure::general(
+                "not trusted: no terminal to confirm, use --yes",
+            ));
+        }
+        print!("These run with your user's permissions. Trust them? [y/N] ");
+        std::io::stdout().flush().map_err(OcodeError::from)?;
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut line)
+            .map_err(OcodeError::from)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            return Err(Failure::general("not trusted"));
+        }
+    }
+    trust::trust(root)?;
+    if !trust::is_config_trusted(root, &config) {
+        return Err(Failure::general(
+            "the project config changed while you were reading it; run `ocode trust` again",
+        ));
+    }
+    println!("trusted; changing these sections will ask again");
+    Ok(())
+}
+
+struct Listed<'a> {
+    name: &'a str,
+    server: &'a McpServerConfig,
+    project: bool,
+    state: &'static str,
+}
+
+fn listed<'a>(config: &'a Config, trusted: bool) -> Vec<Listed<'a>> {
+    let state = |server: &McpServerConfig, blocked: bool| {
+        if !server.enabled {
+            "disabled"
+        } else if blocked {
+            "untrusted"
+        } else {
+            "enabled"
+        }
+    };
+    let global = config
+        .mcp
+        .servers
+        .iter()
+        .filter(|(name, _)| !(trusted && config.project_mcp.servers.contains_key(*name)))
+        .map(|(name, server)| Listed {
+            name,
+            server,
+            project: false,
+            state: state(server, false),
+        });
+    let project = config
+        .project_mcp
+        .servers
+        .iter()
+        .map(|(name, server)| Listed {
+            name,
+            server,
+            project: true,
+            state: state(server, !trusted),
+        });
+    global.chain(project).collect()
+}
+
+pub fn mcp_lines(root: &Path, config: &Config) -> Vec<String> {
+    let trusted = trust::is_config_trusted(root, config);
+    let servers = listed(config, trusted);
+    if servers.is_empty() {
+        return vec!["no MCP servers configured (add [mcp.servers.<name>] to the config)".into()];
+    }
+    let mut lines: Vec<String> = servers
+        .iter()
+        .map(|entry| {
+            let scope = if entry.project { "project" } else { "global" };
+            format!(
+                "{}  {scope}  {}  {}",
+                entry.name,
+                entry.state,
+                launch(entry.server)
+            )
+        })
+        .collect();
+    if servers.iter().any(|entry| entry.state == "untrusted") {
+        lines.push("untrusted servers stay off until you run `ocode trust`".into());
+    }
+    lines
+}
+
+pub fn mcp_list(root: &Path, json: bool) -> Result<(), Failure> {
+    let config = Config::load(Some(root))?;
+    if json {
+        let trusted = trust::is_config_trusted(root, &config);
+        let servers: Vec<_> = listed(&config, trusted)
+            .iter()
+            .map(|entry| {
+                json!({
+                    "name": entry.name,
+                    "scope": if entry.project { "project" } else { "global" },
+                    "state": entry.state,
+                    "launch": launch(entry.server),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::from(servers));
+    } else {
+        for line in mcp_lines(root, &config) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listings_show_commands_but_no_secrets() {
+        let project = "[mcp.servers.a]\ncommand = \"npx\"\nargs = [\"pkg\"]\nenv = { TOKEN_A = \"s3cret\" }\n\
+                       [mcp.servers.b]\nurl = \"https://u:pw@host.test/mcp?key=s3cret\"\n\
+                       [[hooks.pre_tool]]\nmatcher = \"shell\"\ncommand = \"./check.sh\\u001b[2K\"";
+        let config = Config::from_toml_str("", project).unwrap();
+        let text = describe_extensions(&config).join("\n");
+        assert_eq!(
+            text,
+            "MCP server a: TOKEN_A=… npx pkg\nMCP server b: https://host.test/mcp\n\
+             hook pre_tool on shell: ./check.sh[2K"
+        );
+        let states: Vec<_> = listed(&config, false).iter().map(|e| e.state).collect();
+        assert_eq!(states, ["untrusted", "untrusted"]);
+    }
+}
