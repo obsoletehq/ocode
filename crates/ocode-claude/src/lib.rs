@@ -1,9 +1,16 @@
 //! Claude plan provider: drives the official `claude` binary the user installed and signed in to.
 //!
 //! This crate never reads, stores or forwards Claude credentials, and never calls Anthropic
-//! endpoints itself. Child processes must be started without `ANTHROPIC_API_KEY`.
+//! endpoints itself. Child processes are started without `ANTHROPIC_API_KEY` and
+//! `ANTHROPIC_AUTH_TOKEN`.
+
+mod process;
+mod protocol;
+mod session;
 
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ocode_core::{
@@ -13,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+pub use session::ClaudeSession;
+
+const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeAuthStatus {
@@ -115,75 +126,117 @@ impl ClaudeControl {
 #[derive(Debug, Clone)]
 pub struct ClaudeCli {
     bin: String,
+    /// Sessions of this handle answer one prompt and leave nothing behind.
+    one_shot: bool,
 }
 
 impl ClaudeCli {
     pub fn new(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            one_shot: false,
+        }
     }
 
     pub fn bin(&self) -> &str {
         &self.bin
     }
 
+    pub(crate) fn extra_args(&self) -> &'static [&'static str] {
+        if self.one_shot {
+            &["--safe-mode", "--no-session-persistence"]
+        } else {
+            &[]
+        }
+    }
+
     /// `claude auth status`. A missing binary is `installed: false`, not an error.
     pub async fn auth_status(&self) -> Result<ClaudeAuthStatus> {
-        Err(unavailable("auth status"))
+        let Some(version) = self.query(&["--version"]).await? else {
+            return Ok(ClaudeAuthStatus::default());
+        };
+        let Some(status) = self.query(&["auth", "status", "--json"]).await? else {
+            return Ok(ClaudeAuthStatus::default());
+        };
+        // Signed out, the CLI exits non-zero but still prints the status.
+        let json: Value = serde_json::from_slice(&status.stdout).map_err(|_| {
+            OcodeError::Llm(format!(
+                "`claude auth status` printed no JSON ({}): {}",
+                status.status,
+                process::redact(String::from_utf8_lossy(&status.stderr).trim())
+            ))
+        })?;
+        let text = |key: &str| json[key].as_str().map(String::from);
+        Ok(ClaudeAuthStatus {
+            installed: true,
+            version: String::from_utf8_lossy(&version.stdout)
+                .split_whitespace()
+                .next()
+                .map(String::from),
+            logged_in: json["loggedIn"].as_bool().unwrap_or(false),
+            plan: text("subscriptionType"),
+            email: text("email"),
+        })
     }
 
-    /// Starts `claude auth login`; the CLI owns the whole sign-in.
+    /// Starts `claude auth login`; the CLI owns the whole sign-in and shares the caller's
+    /// terminal.
     pub fn spawn_login(&self) -> Result<tokio::process::Child> {
-        Err(unavailable("login"))
+        process::command(&self.bin)
+            .args(["auth", "login"])
+            .spawn()
+            .map_err(|error| process::spawn_error(&self.bin, error))
     }
 
-    /// One prompt, one answer, without tools.
+    /// One prompt, one answer, without tools, user customizations or a saved session.
     pub async fn complete(
         &self,
-        _prompt: &str,
-        _system: Option<&str>,
-        _model: Option<&str>,
+        prompt: &str,
+        system: Option<&str>,
+        model: Option<&str>,
     ) -> Result<ClaudeTurn> {
-        Err(unavailable("completion"))
+        let options = ClaudeSessionOptions {
+            cwd: std::env::current_dir()?,
+            model: model.map(String::from),
+            effort: None,
+            mode: PolicyMode::Ask,
+            resume: None,
+            append_system_prompt: system.map(String::from),
+            disable_tools: true,
+        };
+        let cli = Self {
+            bin: self.bin.clone(),
+            one_shot: true,
+        };
+        let mut session = ClaudeSession::start(&cli, options).await?;
+        let turn = session
+            .run_turn(prompt, &mut |_| {}, &NoTools, &CancellationToken::new())
+            .await?;
+        session.shutdown().await;
+        Ok(turn)
+    }
+
+    /// Runs a short command; `None` when the binary does not exist.
+    async fn query(&self, args: &[&str]) -> Result<Option<std::process::Output>> {
+        let output = process::command(&self.bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(QUERY_TIMEOUT, output).await {
+            Err(_) => Err(OcodeError::Timeout(QUERY_TIMEOUT.as_millis() as u64)),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(Err(error)) => Err(process::spawn_error(&self.bin, error)),
+            Ok(Ok(output)) => Ok(Some(output)),
+        }
     }
 }
 
-pub struct ClaudeSession {
-    options: ClaudeSessionOptions,
-    control: ClaudeControl,
-    commands: mpsc::UnboundedReceiver<ClaudeCommand>,
-}
+struct NoTools;
 
-impl ClaudeSession {
-    pub async fn start(_cli: &ClaudeCli, _options: ClaudeSessionOptions) -> Result<Self> {
-        Err(unavailable("session"))
+#[async_trait]
+impl ClaudeApprovals for NoTools {
+    async fn approve(&self, _request: ClaudeApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny
     }
-
-    pub fn options(&self) -> &ClaudeSessionOptions {
-        &self.options
-    }
-
-    pub fn control(&self) -> ClaudeControl {
-        self.control.clone()
-    }
-
-    /// Runs one user turn. Cancelling `cancel` interrupts it and leaves the session usable.
-    pub async fn run_turn(
-        &mut self,
-        _input: &str,
-        _on_event: &mut (dyn FnMut(ClaudeEvent) + Send),
-        _approvals: &dyn ClaudeApprovals,
-        _cancel: &CancellationToken,
-    ) -> Result<ClaudeTurn> {
-        while self.commands.try_recv().is_ok() {}
-        Err(unavailable("turn"))
-    }
-
-    pub async fn set_mode(&mut self, mode: PolicyMode) -> Result<()> {
-        self.options.mode = mode;
-        Ok(())
-    }
-}
-
-fn unavailable(what: &str) -> OcodeError {
-    OcodeError::Llm(format!("claude plan {what} is not implemented yet"))
 }
