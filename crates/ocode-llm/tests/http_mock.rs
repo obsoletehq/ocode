@@ -1003,3 +1003,197 @@ async fn unreadable_model_list_is_a_clear_error() {
         "{error}"
     );
 }
+
+fn responses_config(base_url: &str, key_env: &str) -> Config {
+    let mut config = openai_config(base_url, key_env);
+    config.providers.get_mut("main").unwrap().dialect = Dialect::OpenaiResponses;
+    config
+}
+
+fn sse(events: &[Value]) -> MockResponse {
+    MockResponse::sse(
+        events
+            .iter()
+            .map(|event| {
+                let kind = event["type"].as_str().unwrap();
+                format!("event: {kind}\ndata: {event}\n\n")
+            })
+            .collect::<String>(),
+    )
+}
+
+fn responses_turn() -> (Vec<Value>, Value) {
+    let reasoning = json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "blob",
+        "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Act"}]});
+    let message = json!({"type": "message", "id": "msg_1", "role": "assistant", "phase": "commentary",
+        "content": [{"type": "output_text", "text": "Reading"}]});
+    let call = json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "read", "arguments": "{\"path\":\"a\"}", "status": "completed"});
+    let done = |index: u64, item: &Value| json!({"type": "response.output_item.done", "output_index": index, "item": item});
+    let events = vec![
+        json!({"type": "response.created", "response": {}}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 0, "delta": "Plan"}),
+        json!({"type": "response.reasoning_summary_part.added", "output_index": 0, "summary_index": 1}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 0, "summary_index": 1, "delta": "Act"}),
+        done(0, &reasoning),
+        json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Reading"}),
+        done(1, &message),
+        json!({"type": "response.output_item.added", "output_index": 2, "item": {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": ""}}),
+        json!({"type": "response.function_call_arguments.delta", "output_index": 2, "delta": "{\"path\":\"a\"}"}),
+        done(2, &call),
+        json!({"type": "response.completed", "response": {"status": "completed", "output": [],
+            "usage": {"input_tokens": 100, "output_tokens": 7,
+                "input_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 10}}}}),
+    ];
+    (events, reasoning)
+}
+
+#[tokio::test]
+async fn responses_streams_a_tool_turn_and_replays_it_statelessly() {
+    set_api_key("OCODE_TEST_KEY_RESPONSES", "sk-resp");
+    let (events, reasoning) = responses_turn();
+    let server = MockServer::start(vec![
+        sse(&events),
+        MockResponse::json(
+            json!({"status": "completed", "output": [{"type": "message", "content":
+                [{"type": "output_text", "text": "done"}]}]})
+            .to_string(),
+        ),
+    ])
+    .await;
+    let client = client_for(responses_config(
+        &format!("{}/v1", server.base_url()),
+        "OCODE_TEST_KEY_RESPONSES",
+    ));
+    let mut request = with_effort(Effort::High);
+    request.tools = vec![ocode_core::ToolSpec {
+        name: "read".into(),
+        description: "read a file".into(),
+        input_schema: json!({"type": "object"}),
+    }];
+    let (result, seen) = stream_worker(&client, request.clone()).await;
+    let response = result.unwrap();
+    assert_eq!(response.stop_reason, StopReason::ToolUse);
+    assert_eq!(response.message.text(), "Reading");
+    assert_eq!(response.message.tool_uses()[0].2, &json!({"path": "a"}));
+    assert_eq!(response.usage.input_tokens, 30);
+    assert_eq!(response.usage.cache_read_tokens, 60);
+    assert_eq!(response.usage.cache_creation_tokens, 10);
+    let thinking: String = seen
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::ThinkingDelta(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking, "Plan\n\nAct");
+    assert!(matches!(&response.message.content[0],
+        ContentBlock::Thinking { text, .. } if text == "Plan\n\nAct"));
+
+    request.messages.push(response.message);
+    request.messages.push(Message::new(
+        Role::Tool,
+        vec![ContentBlock::tool_result("call_1", "contents", false)],
+    ));
+    let answer = client.complete("worker", request).await.unwrap();
+    assert_eq!(answer.message.text(), "done");
+    assert_eq!(answer.stop_reason, StopReason::EndTurn);
+
+    let requests = server.requests();
+    assert_eq!(requests[0].path, "/v1/responses");
+    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(body["store"], false);
+    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body["instructions"], "be brief");
+    assert_eq!(
+        body["reasoning"],
+        json!({"effort": "high", "summary": "auto"})
+    );
+    assert_eq!(body["max_output_tokens"], 256);
+    assert_eq!(body["tools"][0]["strict"], false);
+    assert_eq!(body["tools"][0]["name"], "read");
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role": "user", "content": "hi"},
+            reasoning,
+            {"role": "assistant", "content": "Reading", "phase": "commentary"},
+            {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": "{\"path\":\"a\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "contents"},
+        ])
+    );
+}
+
+#[tokio::test]
+async fn responses_incomplete_output_stops_at_max_tokens() {
+    set_api_key("OCODE_TEST_KEY_INCOMPLETE", "sk");
+    let server = MockServer::start(vec![sse(&[
+        json!({"type": "response.output_item.done", "output_index": 0, "item":
+            {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{\"pa", "status": "incomplete"}}),
+        json!({"type": "response.incomplete", "response": {"status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"}}}),
+    ])])
+    .await;
+    let client = client_for(responses_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_INCOMPLETE",
+    ));
+    let response = stream_worker(&client, request()).await.0.unwrap();
+    assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    assert!(response.message.content.is_empty());
+}
+
+#[tokio::test]
+async fn responses_failures_are_reported_and_server_errors_retried() {
+    set_api_key("OCODE_TEST_KEY_FAILED", "sk");
+    let failed = |code: &str| {
+        sse(&[json!({"type": "response.failed", "response":
+            {"status": "failed", "error": {"code": code, "message": "boom"}}})])
+    };
+    let server = MockServer::start(vec![
+        failed("server_error"),
+        sse(&[json!({"type": "error", "code": "rate_limit_exceeded", "message": "slow"})]),
+        failed("invalid_prompt"),
+    ])
+    .await;
+    let client = client_for(responses_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_FAILED",
+    ));
+    let error = stream_worker(&client, request()).await.0.unwrap_err();
+    assert!(
+        error.to_string().contains("invalid_prompt: boom"),
+        "{error}"
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn responses_refused_summary_keeps_the_effort() {
+    set_api_key("OCODE_TEST_KEY_SUMMARY", "sk");
+    let ok = || MockResponse::json(json!({"status": "completed", "output": []}).to_string());
+    let server = MockServer::start(vec![
+        MockResponse::status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"Your organization must be verified to generate reasoning summaries"}}"#,
+        ),
+        ok(),
+        ok(),
+    ])
+    .await;
+    let client = client_for(responses_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_SUMMARY",
+    ));
+    for _ in 0..2 {
+        client
+            .complete("worker", with_effort(Effort::Low))
+            .await
+            .unwrap();
+    }
+    for request in &server.requests()[1..] {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["reasoning"], json!({"effort": "low"}));
+    }
+}

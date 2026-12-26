@@ -20,6 +20,8 @@ pub enum Dialect {
     #[default]
     Openai,
     Anthropic,
+    /// OpenAI's Responses API.
+    OpenaiResponses,
     /// The user's installed `claude` binary, signed in with their plan.
     ClaudeCli,
 }

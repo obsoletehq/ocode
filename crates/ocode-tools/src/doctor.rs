@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ocode_config::{Config, app_data_dir, global_config_path, project_config_path};
+use ocode_config::{Config, Dialect, app_data_dir, global_config_path, project_config_path};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,7 +119,7 @@ pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
             .iter()
             .map(|(name, provider)| ProviderSummary {
                 name: name.clone(),
-                dialect: format!("{:?}", provider.dialect).to_lowercase(),
+                dialect: dialect_name(provider.dialect),
                 base_url: provider.base_url.clone(),
                 api_key_env: provider.api_key_env.clone(),
                 // Keyless providers are not missing anything.
@@ -151,6 +151,13 @@ pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
         linkers,
         config: config_summary,
         macos_permissions: macos_permissions(),
+    }
+}
+
+fn dialect_name(dialect: Dialect) -> String {
+    match serde_json::to_value(dialect) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{dialect:?}"),
     }
 }
 

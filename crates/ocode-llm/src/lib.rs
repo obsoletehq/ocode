@@ -5,6 +5,7 @@ pub mod compaction;
 mod models;
 mod openai;
 mod presets;
+mod responses;
 mod sse;
 mod thinking;
 
@@ -70,6 +71,8 @@ pub(crate) struct RequestOptions {
     pub reasoning: bool,
     /// Send back thinking blocks from earlier turns.
     pub history_thinking: bool,
+    /// Ask for reasoning summaries where they are a separate option.
+    pub summary: bool,
 }
 
 enum Failure {
@@ -240,13 +243,20 @@ impl LlmClient {
             stream,
             reasoning: !self.refused().contains(&refusal_key),
             history_thinking: true,
+            summary: true,
         };
+        let summary_key = format!("summary\n{refusal_key}");
+        options.summary = !self.refused().contains(&summary_key);
+        let mut dropped_summary = false;
         let mut dropped_reasoning = false;
         let mut attempt = 1;
         loop {
             let prepared = prepare_request(provider, role_config, &request, secret, options)?;
             let failure = match self.attempt(&prepared, provider, stream, on_event).await {
                 Ok(parsed) => {
+                    if dropped_summary {
+                        self.refused().insert(summary_key);
+                    }
                     if dropped_reasoning {
                         self.refused().insert(refusal_key);
                     }
@@ -265,6 +275,16 @@ impl LlmClient {
                         if options.history_thinking && refuses_history_thinking(&body) {
                             tracing::warn!("provider refused earlier thinking; resending without");
                             options.history_thinking = false;
+                            continue;
+                        }
+                        // Summaries can need a verified organisation; keep the effort.
+                        if provider.dialect == Dialect::OpenaiResponses
+                            && prepared.reasoning
+                            && options.summary
+                            && body.to_ascii_lowercase().contains("summar")
+                        {
+                            options.summary = false;
+                            dropped_summary = true;
                             continue;
                         }
                         if prepared.reasoning && refuses_reasoning(&body, &prepared) {
@@ -362,6 +382,7 @@ impl LlmClient {
         };
         match provider.dialect {
             Dialect::Openai => openai::parse_response(&body, provider),
+            Dialect::OpenaiResponses => responses::parse_response(&body),
             Dialect::Anthropic => anthropic::parse_response(&body),
             Dialect::ClaudeCli => Err(claude_cli_unsupported()),
         }
@@ -502,6 +523,8 @@ fn refuses_history_thinking(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     body.contains("bound to a different conversation")
         || (body.contains("signature") && body.contains("thinking"))
+        // Reasoning items encrypted for another model or organisation.
+        || body.contains("encrypted")
 }
 
 fn refuses_reasoning(body: &str, prepared: &PreparedRequest) -> bool {
@@ -520,7 +543,12 @@ fn is_transient_stream_error(data: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(data) else {
         return false;
     };
-    let Some(error) = value.get("error") else {
+    // The Responses API puts these under `response.error` or on the event itself.
+    let Some(error) = value
+        .get("error")
+        .or_else(|| value.pointer("/response/error"))
+        .or_else(|| (value["type"] == "error").then_some(&value))
+    else {
         return false;
     };
     if error
@@ -563,12 +591,14 @@ pub(crate) struct HttpRequest {
 enum StreamState {
     Openai(openai::StreamState),
     Anthropic(anthropic::StreamState),
+    Responses(responses::StreamState),
 }
 
 impl StreamState {
     fn new(provider: &ProviderConfig) -> Self {
         match provider.dialect {
             Dialect::Openai => Self::Openai(openai::StreamState::new(provider)),
+            Dialect::OpenaiResponses => Self::Responses(responses::StreamState::default()),
             // `prepare_request` rejects `claude_cli` before a stream exists.
             Dialect::Anthropic | Dialect::ClaudeCli => {
                 Self::Anthropic(anthropic::StreamState::new())
@@ -584,6 +614,7 @@ impl StreamState {
         match self {
             Self::Openai(state) => state.handle_event(event, on_event),
             Self::Anthropic(state) => state.handle_event(event, on_event),
+            Self::Responses(state) => state.handle_event(event, on_event),
         }
     }
 
@@ -591,6 +622,7 @@ impl StreamState {
         match self {
             Self::Openai(state) => state.is_complete(),
             Self::Anthropic(state) => state.is_complete(),
+            Self::Responses(state) => state.is_complete(),
         }
     }
 
@@ -598,6 +630,7 @@ impl StreamState {
         match self {
             Self::Openai(state) => state.finish(on_event),
             Self::Anthropic(state) => state.finish(on_event),
+            Self::Responses(state) => state.finish(on_event),
         }
     }
 }
@@ -612,6 +645,9 @@ fn prepare_request(
     let http_request = match provider.dialect {
         Dialect::Openai => openai::build_request(provider, role, request, api_key, options)?,
         Dialect::Anthropic => anthropic::build_request(provider, role, request, api_key, options)?,
+        Dialect::OpenaiResponses => {
+            responses::build_request(provider, role, request, api_key, options)?
+        }
         Dialect::ClaudeCli => return Err(claude_cli_unsupported()),
     };
     let body = serde_json::to_vec(&http_request.body)

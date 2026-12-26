@@ -552,6 +552,7 @@ mod tests {
             stream,
             reasoning: true,
             history_thinking: true,
+            summary: true,
         };
         build_request(provider, &role(), request, Some(api_key), options)
     }
