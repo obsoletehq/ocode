@@ -1,27 +1,34 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# Installs ocode with cargo. Works from a checkout and piped from curl.
+# Everything runs from main, called on the last line: a truncated download does nothing.
 
-REPO_URL="${OCODE_REPO:-https://github.com/obsoletehq/ocode.git}"
-BIN_DIR="${OCODE_BIN_DIR:-$HOME/.local/bin}"
-SKIP_OPTIONAL="${OCODE_SKIP_OPTIONAL:-0}"
+# Kept equal to rust-toolchain.toml; `cargo install --git` does not read that file.
+PINNED_TOOLCHAIN=1.100.1
+MINIMUM_RUST_MINOR=99
 
-info() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
-fail() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+info() { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+fail() {
+  printf 'error: %s\n' "$*" >&2
+  exit 1
+}
 have() { command -v "$1" >/dev/null 2>&1; }
 
-case "$(uname -s)" in
-  Darwin) PLATFORM=macos ;;
-  Linux) PLATFORM=linux ;;
-  MINGW* | MSYS* | CYGWIN*) fail "run this under WSL, or install Rust and run cargo install --git $REPO_URL ocode-cli" ;;
-  *) fail "unsupported platform $(uname -s); macOS and Linux are supported" ;;
-esac
+usage() {
+  cat <<'USAGE'
+usage: install.sh [--with-optional]
 
-ARCH="$(uname -m)"
-mkdir -p "$BIN_DIR"
-case ":$PATH:" in *":$BIN_DIR:"*) ;; *) export PATH="$BIN_DIR:$PATH" ;; esac
+  --with-optional   also install system packages (through Homebrew on macOS, which is
+                    installed when missing, or apt, dnf, pacman) and optional third-party
+                    tools: ripgrep, fd, jq, ast-grep, difftastic, gh, moli, blood-browser,
+                    curl-impersonate
 
-info "Platform $PLATFORM, architecture $ARCH"
+Environment: OCODE_REPO (git URL), OCODE_BIN_DIR (for optional tools),
+OCODE_WITH_OPTIONAL=1 (same as --with-optional).
+
+Piped: curl -fsSL <url>/install.sh | sh -s -- --with-optional
+USAGE
+}
 
 install_system_packages() {
   if [ "$PLATFORM" = macos ]; then
@@ -51,40 +58,85 @@ install_system_packages() {
   fi
 }
 
+require_build_tools() {
+  have cc || have gcc || have clang ||
+    fail "no C compiler. macOS: xcode-select --install. Linux: install gcc (or rerun with --with-optional)"
+}
+
 install_rust() {
-  if have cargo; then
+  if have cargo || have rustup; then
     return
   fi
+  have curl || fail "curl is needed to install Rust"
   info "Installing Rust via rustup"
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-  if [ -f "$HOME/.cargo/env" ]; then
-    # shellcheck disable=SC1090
-    . "$HOME/.cargo/env"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+    sh -s -- -y --profile minimal --default-toolchain "$PINNED_TOOLCHAIN"
+  PATH="$HOME/.cargo/bin:$PATH"
+  export PATH
+  have cargo || fail "rustup did not provide cargo; see https://rustup.rs"
+}
+
+# Runs cargo with the pinned toolchain under rustup, else with a new enough cargo.
+run_cargo() {
+  if have rustup; then
+    rustup run "$PINNED_TOOLCHAIN" cargo "$@"
+  else
+    cargo "$@"
   fi
-  export PATH="$HOME/.cargo/bin:$PATH"
+}
+
+prepare_toolchain() {
+  if have rustup; then
+    rustup toolchain install "$PINNED_TOOLCHAIN" --profile minimal ||
+      fail "cannot install Rust $PINNED_TOOLCHAIN"
+    return
+  fi
+  minor="$(cargo --version | sed -n 's/^cargo 1\.\([0-9][0-9]*\).*/\1/p')"
+  if [ -z "$minor" ] || [ "$minor" -lt "$MINIMUM_RUST_MINOR" ]; then
+    fail "Rust 1.$MINIMUM_RUST_MINOR or newer is needed; update it or install rustup (https://rustup.rs)"
+  fi
+}
+
+# The checkout this script lives in, or nothing when piped.
+checkout_dir() {
+  case "$0" in
+    install.sh | */install.sh) ;;
+    *) return 0 ;;
+  esac
+  [ -f "$0" ] || return 0
+  dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)" || return 0
+  if [ -f "$dir/crates/ocode-cli/Cargo.toml" ]; then
+    printf '%s\n' "$dir"
+  fi
 }
 
 install_ocode() {
-  local here source_dir
-  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  if [ -f "$here/crates/ocode-cli/Cargo.toml" ]; then
+  here="$(checkout_dir)"
+  if [ -n "$here" ]; then
     info "Installing ocode from $here"
-    (cd "$here" && cargo install --locked --path crates/ocode-cli --force)
+    # The checkout asks for the mold linker on Linux; build without it when absent.
+    if [ "$PLATFORM" = linux ] && ! have mold; then
+      warn "mold is not installed; linking with the default linker"
+      RUSTFLAGS="${RUSTFLAGS:-}"
+      export RUSTFLAGS
+    fi
+    (cd "$here" && run_cargo install --locked --path crates/ocode-cli --force) ||
+      fail "the build failed"
     return
   fi
   info "Installing ocode from $REPO_URL"
-  if ! cargo install --locked --git "$REPO_URL" --package ocode-cli --force; then
-    warn "could not clone $REPO_URL (private repository?); set OCODE_REPO to a reachable clone"
-    return 1
-  fi
+  run_cargo install --locked --git "$REPO_URL" --force ocode-cli ||
+    fail "cargo install failed; if $REPO_URL is not reachable, set OCODE_REPO to a clone that is"
 }
 
 install_curl_impersonate_linux() {
-  local arch_tag asset url tmp bin_dir
   case "$ARCH" in
     x86_64) arch_tag="x86_64-linux-gnu" ;;
     aarch64 | arm64) arch_tag="aarch64-linux-gnu" ;;
-    *) warn "no prebuilt curl-impersonate for $ARCH"; return ;;
+    *)
+      warn "no prebuilt curl-impersonate for $ARCH"
+      return
+      ;;
   esac
   url="$(curl -fsSL https://api.github.com/repos/lexiforest/curl-impersonate/releases/latest |
     grep -o '"browser_download_url": *"[^"]*'"$arch_tag"'\.tar\.gz"' |
@@ -129,16 +181,63 @@ install_optional_tools() {
   fi
 }
 
-install_system_packages
-install_rust
-install_ocode
-if [ "$SKIP_OPTIONAL" != "1" ]; then
-  install_optional_tools
-fi
+main() {
+  set -eu
 
-info "Done"
-if have ocode; then
-  ocode doctor || true
-else
-  warn "ocode is not on PATH yet; add $HOME/.cargo/bin and $BIN_DIR to PATH and run ocode doctor"
-fi
+  with_optional="${OCODE_WITH_OPTIONAL:-0}"
+  for arg in "$@"; do
+    case "$arg" in
+      --with-optional) with_optional=1 ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *) fail "unknown option $arg (see --help)" ;;
+    esac
+  done
+
+  REPO_URL="${OCODE_REPO:-https://github.com/obsoletehq/ocode.git}"
+  BIN_DIR="${OCODE_BIN_DIR:-$HOME/.local/bin}"
+  case "$(uname -s)" in
+    Darwin) PLATFORM=macos ;;
+    Linux) PLATFORM=linux ;;
+    MINGW* | MSYS* | CYGWIN*) fail "run this under WSL, or install Rust and run cargo install --git $REPO_URL ocode-cli" ;;
+    *) fail "unsupported platform $(uname -s); macOS and Linux are supported" ;;
+  esac
+  ARCH="$(uname -m)"
+  info "Platform $PLATFORM, architecture $ARCH"
+
+  # cargo may be installed but not yet on PATH.
+  if ! have cargo && [ -d "$HOME/.cargo/bin" ]; then
+    PATH="$HOME/.cargo/bin:$PATH"
+    export PATH
+  fi
+
+  if [ "$with_optional" = 1 ]; then
+    mkdir -p "$BIN_DIR"
+    case ":$PATH:" in
+      *":$BIN_DIR:"*) ;;
+      *)
+        PATH="$BIN_DIR:$PATH"
+        export PATH
+        ;;
+    esac
+    install_system_packages
+  fi
+  require_build_tools
+  install_rust
+  prepare_toolchain
+  install_ocode
+  if [ "$with_optional" = 1 ]; then
+    install_optional_tools
+  fi
+
+  info "Done"
+  if have ocode; then
+    info "Run 'ocode init' to choose a model provider, then 'ocode' in a project"
+  else
+    warn "ocode is not on PATH yet; add $HOME/.cargo/bin to PATH, then run 'ocode init'"
+  fi
+}
+
+main "$@"

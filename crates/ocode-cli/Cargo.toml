@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 ocode-server.workspace = true
+ocode-claude.workspace = true
+ocode-mcp.workspace = true
 ocode-core.workspace = true
 ocode-config.workspace = true
 ocode-tools.workspace = true
@@ -18,6 +20,7 @@ ocode-policy.workspace = true
 ocode-runtime.workspace = true
 ocode-protocol.workspace = true
 ocode-git.workspace = true
+ocode-llm.workspace = true
 ocode-taste.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util"] }
 clap.workspace = true
@@ -25,6 +28,13 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 async-trait.workspace = true
+clap_complete = "4"
+crossterm = "0.29"
+reedline = "0.54"
+unicode-width = "0.2"
+ignore.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+portable-pty = "0.9"
