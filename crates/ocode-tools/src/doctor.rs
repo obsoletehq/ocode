@@ -96,6 +96,7 @@ pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
         ("snapshot", "repomix"),
         ("render", config.web.moli_bin.as_str()),
         ("render", config.web.blood_bin.as_str()),
+        ("render", config.web.curl_bin.as_str()),
     ] {
         tools.push(probe(category, candidate));
     }
