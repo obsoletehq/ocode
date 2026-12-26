@@ -117,7 +117,7 @@ async fn dispatch(command: Command, project_root: PathBuf) -> Result<u8, Failure
         Command::Trust { yes } => project::trust_project(&project_root, yes)?,
         Command::Mcp {
             action: McpAction::List { json },
-        } => project::mcp_list(&project_root, json)?,
+        } => project::mcp_list(&project_root, json).await?,
         Command::Ui { port, no_open } => maintenance::ui(project_root, port, no_open).await?,
         Command::Completions { shell } => maintenance::completions(shell),
         Command::Doctor { json } => maintenance::doctor(json, &project_root)?,

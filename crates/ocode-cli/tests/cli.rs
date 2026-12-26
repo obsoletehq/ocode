@@ -177,7 +177,11 @@ fn trust_shows_what_would_run_and_enables_it_in_listings() {
     assert!(stdout.contains("./done.sh"), "{stdout}");
     let (code, _, stderr) = out(&sandbox.command(&["trust", "--yes"]).output().unwrap());
     assert_eq!(code, 0, "{stderr}");
-    assert!(list().contains("docs  project  enabled"));
+    assert!(
+        list().contains("docs  project  failed  docs-server"),
+        "{}",
+        list()
+    );
 }
 
 #[test]

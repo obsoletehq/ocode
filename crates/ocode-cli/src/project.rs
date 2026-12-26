@@ -5,6 +5,7 @@ use std::path::Path;
 
 use ocode_config::{Config, McpServerConfig, trust};
 use ocode_core::OcodeError;
+use ocode_mcp::{McpManager, McpServerStatus, McpState};
 use serde_json::json;
 
 use crate::Failure;
@@ -141,48 +142,76 @@ fn listed<'a>(config: &'a Config, trusted: bool) -> Vec<Listed<'a>> {
     global.chain(project).collect()
 }
 
-pub fn mcp_lines(root: &Path, config: &Config) -> Vec<String> {
+/// Connects what is allowed to run and reports how each server answered.
+async fn connect(config: &Config, trusted: bool) -> Result<Vec<McpServerStatus>, Failure> {
+    let manager = McpManager::connect(&config.mcp_servers(trusted)).await?;
+    let status = manager.status();
+    manager.shutdown().await;
+    Ok(status)
+}
+
+/// The state of a listed server, as connecting found it.
+fn state_of(entry: &Listed<'_>, status: &[McpServerStatus]) -> (String, Option<String>) {
+    let found = status
+        .iter()
+        .find(|status| status.name == entry.name && entry.state == "enabled");
+    match found {
+        Some(found) => match found.state {
+            McpState::Connected => (format!("connected, {} tools", found.tools), None),
+            McpState::Failed => ("failed".to_owned(), found.error.as_deref().map(one_line)),
+            McpState::Disabled => ("disabled".to_owned(), None),
+        },
+        None => (entry.state.to_owned(), None),
+    }
+}
+
+pub async fn mcp_lines(root: &Path, config: &Config) -> Result<Vec<String>, Failure> {
     let trusted = trust::is_config_trusted(root, config);
     let servers = listed(config, trusted);
     if servers.is_empty() {
-        return vec!["no MCP servers configured (add [mcp.servers.<name>] to the config)".into()];
+        return Ok(vec![
+            "no MCP servers configured (add [mcp.servers.<name>] to the config)".into(),
+        ]);
     }
-    let mut lines: Vec<String> = servers
-        .iter()
-        .map(|entry| {
-            let scope = if entry.project { "project" } else { "global" };
-            format!(
-                "{}  {scope}  {}  {}",
-                entry.name,
-                entry.state,
-                launch(entry.server)
-            )
-        })
-        .collect();
+    let status = connect(config, trusted).await?;
+    let mut lines = Vec::new();
+    for entry in &servers {
+        let scope = if entry.project { "project" } else { "global" };
+        let (state, error) = state_of(entry, &status);
+        lines.push(format!(
+            "{}  {scope}  {state}  {}",
+            entry.name,
+            launch(entry.server)
+        ));
+        lines.extend(error.map(|error| format!("    {error}")));
+    }
     if servers.iter().any(|entry| entry.state == "untrusted") {
         lines.push("untrusted servers stay off until you run `ocode trust`".into());
     }
-    lines
+    Ok(lines)
 }
 
-pub fn mcp_list(root: &Path, json: bool) -> Result<(), Failure> {
+pub async fn mcp_list(root: &Path, json: bool) -> Result<(), Failure> {
     let config = Config::load(Some(root))?;
     if json {
         let trusted = trust::is_config_trusted(root, &config);
+        let status = connect(&config, trusted).await?;
         let servers: Vec<_> = listed(&config, trusted)
             .iter()
             .map(|entry| {
+                let (state, error) = state_of(entry, &status);
                 json!({
                     "name": entry.name,
                     "scope": if entry.project { "project" } else { "global" },
-                    "state": entry.state,
+                    "state": state,
+                    "error": error,
                     "launch": launch(entry.server),
                 })
             })
             .collect();
         println!("{}", serde_json::Value::from(servers));
     } else {
-        for line in mcp_lines(root, &config) {
+        for line in mcp_lines(root, &config).await? {
             println!("{line}");
         }
     }

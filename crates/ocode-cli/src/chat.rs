@@ -460,7 +460,7 @@ impl Chat {
                 self.say("(context cleared)");
             }
             "mcp" => {
-                for line in project::mcp_lines(&self.root, &self.config) {
+                for line in project::mcp_lines(&self.root, &self.config).await? {
                     self.say(&line);
                 }
             }
