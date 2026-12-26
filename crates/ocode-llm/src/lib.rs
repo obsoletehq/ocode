@@ -3,6 +3,7 @@
 mod anthropic;
 pub mod compaction;
 mod openai;
+mod presets;
 mod sse;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use ocode_core::{
 };
 use serde_json::Value;
 
+pub use crate::presets::{ProviderPreset, presets};
 use crate::sse::{SseEvent, SseParser};
 
 const MAX_ATTEMPTS: u32 = 3;
