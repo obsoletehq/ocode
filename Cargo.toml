@@ -19,6 +19,9 @@ ocode-tools = { path = "crates/ocode-tools" }
 ocode-git = { path = "crates/ocode-git" }
 ocode-protocol = { path = "crates/ocode-protocol" }
 ocode-runtime = { path = "crates/ocode-runtime" }
+ocode-claude = { path = "crates/ocode-claude" }
+ocode-mcp = { path = "crates/ocode-mcp" }
+ocode-server = { path = "crates/ocode-server" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,6 +46,8 @@ legible = "0.5"
 dom_smoothie = "0.20"
 html-to-markdown-rs = "4"
 tempfile = "3"
+axum = { version = "0.8", features = ["ws"] }
+rust-embed = "8"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.dev]
