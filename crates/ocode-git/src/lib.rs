@@ -123,7 +123,9 @@ impl GitRepo {
             Some(1) => {}
             _ => return Err(git_error(&staged)),
         }
-        run_git_checked(&worktree, ["commit", "-m", message])?;
+        let mut command = Git::new(&worktree)?.command();
+        with_identity(&mut command, &worktree)?;
+        cmd::checked(command.args(["commit", "-m", message]).output()?)?;
         let sha = run_git_checked(&worktree, ["rev-parse", "HEAD"])?;
         Ok(Some(sha.trim().to_string()))
     }
@@ -182,10 +184,11 @@ impl GitRepo {
                 .filter(|file| integrated_files.contains(*file))
                 .cloned()
                 .collect();
-            let merge = run_git(
-                &self.root,
-                ["merge", "--no-ff", "--no-edit", branch.as_str()],
-            )?;
+            let mut command = Git::new(&self.root)?.command();
+            with_identity(&mut command, &self.root)?;
+            let merge = command
+                .args(["merge", "--no-ff", "--no-edit", branch.as_str()])
+                .output()?;
             if !merge.status.success() {
                 let unmerged = parse_lines(&run_git_checked(
                     &self.root,
@@ -481,6 +484,30 @@ where
     Git::new(cwd)?.text(args)
 }
 
+/// Lets ocode commit on its own branches when git has no identity to use: each missing
+/// name or address becomes `ocode`. A configured or detectable identity is kept.
+fn with_identity(command: &mut Command, cwd: &Path) -> Result<()> {
+    let git = Git::new(cwd)?;
+    for role in ["AUTHOR", "COMMITTER"] {
+        let ident = format!("GIT_{role}_IDENT");
+        if git.output(["var", &ident])?.status.success() {
+            continue;
+        }
+        for (field, key, fallback) in [
+            ("NAME", "user.name", "ocode"),
+            ("EMAIL", "user.email", "ocode@localhost"),
+        ] {
+            let variable = format!("GIT_{role}_{field}");
+            let set = std::env::var_os(&variable).is_some_and(|value| !value.is_empty())
+                || git.query(["config", "--get", key])?.is_some();
+            if !set {
+                command.env(variable, fallback);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn merge_error(output: &Output, overlap: &[String]) -> OcodeError {
     let message = stderr_message(output);
     if overlap.is_empty() {
@@ -730,6 +757,47 @@ mod tests {
             .expect("commit on unborn branch")
             .expect("commit sha");
         assert_eq!(sha, git(&test.root, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn commits_and_merges_work_without_a_git_identity() {
+        let test = init_repo();
+        git(&test.root, &["config", "--unset", "user.name"]);
+        git(&test.root, &["config", "--unset", "user.email"]);
+        // What a Linux machine without a mail domain does.
+        git(&test.root, &["config", "user.useConfigOnly", "true"]);
+        let path = test.root.join(".ocode/worktrees/anonymous");
+        test.repo
+            .worktree_add(&path, "ocode/task/anonymous", Some("main"))
+            .expect("add worktree");
+        fs::write(path.join("new.txt"), "new\n").expect("write file");
+        test.repo
+            .commit_all(&path, "add file")
+            .expect("commit without identity");
+        assert_eq!(
+            git(&path, &["log", "-1", "--format=%an <%ae> %cn <%ce>"]),
+            "ocode <ocode@localhost> ocode <ocode@localhost>"
+        );
+        test.repo
+            .merge_branches(
+                "ocode/task/integration",
+                &["ocode/task/anonymous".to_string()],
+                "main",
+            )
+            .expect("merge without identity");
+        assert_eq!(
+            git(&test.root, &["log", "-1", "--format=%an %cn"]),
+            "ocode ocode"
+        );
+
+        // A half configured identity keeps the part that is there.
+        git(&test.root, &["config", "user.name", "Somebody"]);
+        fs::write(path.join("more.txt"), "more\n").expect("write file");
+        test.repo.commit_all(&path, "more").expect("commit");
+        assert_eq!(
+            git(&path, &["log", "-1", "--format=%an <%ae>"]),
+            "Somebody <ocode@localhost>"
+        );
     }
 
     #[test]

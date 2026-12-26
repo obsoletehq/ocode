@@ -2,12 +2,15 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use futures_util::StreamExt;
 use ocode_claude::ClaudeCli;
 use ocode_config::{Config, Dialect, global_config_path};
 use ocode_core::{ApprovalDecision, Effort, PolicyMode};
@@ -24,6 +27,8 @@ use crate::session::{Session, session_config, working_directory};
 use crate::{assets, files, security, settings, trust, ws};
 
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DRAINED_BYTES: u64 = 16 * 1024 * 1024;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_FILE_RESULTS: usize = 50;
 const MAX_FILE_RESULTS: usize = 200;
 
@@ -68,8 +73,34 @@ pub(crate) fn router(app: Arc<App>) -> Router {
         .method_not_allowed_fallback(wrong_method)
         .fallback(static_file)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(refuse_oversized))
         .layer(guard)
         .with_state(app)
+}
+
+/// Refuses a declared oversized body. A moderately oversized one is read and discarded
+/// first: closing while the client is still sending would lose the answer. It runs behind the
+/// guard, keeps nothing in memory and is bounded in size and time.
+async fn refuse_oversized(request: Request, next: Next) -> Response {
+    let declared = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    let Some(length) = declared.filter(|length| *length > MAX_BODY_BYTES as u64) else {
+        return next.run(request).await;
+    };
+    if length <= MAX_DRAINED_BYTES {
+        let mut body = request.into_body().into_data_stream();
+        let drain = async { while let Some(Ok(_)) = body.next().await {} };
+        // A client that stalls gets the answer anyway.
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
+    }
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "payload_too_large",
+        format!("the request body is larger than {MAX_BODY_BYTES} bytes"),
+    )
+    .into_response()
 }
 
 async fn wrong_method() -> ApiError {
