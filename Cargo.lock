@@ -1686,10 +1686,18 @@ dependencies = [
 name = "ocode-mcp"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "blake3",
+ "futures-util",
  "ocode-config",
  "ocode-core",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
