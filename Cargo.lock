@@ -1588,11 +1588,14 @@ name = "ocode-claude"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "ocode-core",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]
