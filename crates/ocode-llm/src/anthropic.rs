@@ -8,7 +8,7 @@ use ocode_core::{
 use serde_json::{Map, Value, json};
 
 use crate::sse::SseEvent;
-use crate::thinking::{self, REDACTED_PREFIX, TOOL_EXTRA_PREFIX};
+use crate::thinking::{self, REDACTED_PREFIX};
 use crate::{
     HttpRequest, RequestOptions, StreamEvent, effective_max_tokens, effective_model, error_message,
     parse_tool_arguments, temperature_value,
@@ -154,7 +154,7 @@ fn build_messages(messages: &[Message], claude: bool, keep_thinking: bool) -> Ve
 
 fn convert_thinking(text: &str, signature: Option<&str>, claude: bool) -> Option<Value> {
     match signature {
-        Some(signature) if signature.starts_with(TOOL_EXTRA_PREFIX) => None,
+        Some(signature) if thinking::is_vendor_data(signature) => None,
         Some(signature) => Some(match signature.strip_prefix(REDACTED_PREFIX) {
             Some(data) => json!({"type": "redacted_thinking", "data": data}),
             None => json!({"type": "thinking", "thinking": text, "signature": signature}),
@@ -640,6 +640,7 @@ mod tests {
             stream,
             reasoning: true,
             history_thinking: true,
+            summary: true,
         };
         build_request(provider, &role(), request, Some(api_key), options)
     }

@@ -9,6 +9,13 @@ use serde_json::{Value, json};
 pub(crate) const REDACTED_PREFIX: &str = "redacted:";
 /// Marks vendor data attached to an OpenAI-dialect tool call, kept so it can be echoed back.
 pub(crate) const TOOL_EXTRA_PREFIX: &str = "extra:";
+/// Marks a Responses API item kept to be sent back.
+pub(crate) const RESPONSES_PREFIX: &str = "openai:";
+
+/// Whether the signature is one Anthropic issued, not data another adapter keeps there.
+pub(crate) fn is_vendor_data(signature: &str) -> bool {
+    signature.starts_with(TOOL_EXTRA_PREFIX) || signature.starts_with(RESPONSES_PREFIX)
+}
 
 const INTERLEAVED_BETA: &str = "interleaved-thinking-2025-05-14";
 const MIN_BUDGET: u32 = 1024;
@@ -198,7 +205,7 @@ fn tool_turn_lacks_thinking(messages: &[Message]) -> bool {
         .is_some_and(|message| {
             !message.content.iter().any(|block| {
                 matches!(block, ContentBlock::Thinking { signature: Some(signature), .. }
-                    if !signature.starts_with(TOOL_EXTRA_PREFIX))
+                    if !is_vendor_data(signature))
             })
         })
 }
@@ -276,6 +283,48 @@ pub(crate) fn openai(
         out.max_tokens = with_headroom(max_tokens, effort, ADAPTIVE_OUTPUT_CAP);
     }
     out.omit_temperature = vendor == Vendor::Openai && effort != Effort::Off;
+    out
+}
+
+#[derive(Debug)]
+pub(crate) struct ResponsesThinking {
+    pub effort: Option<&'static str>,
+    pub wants_summary: bool,
+    pub max_tokens: u32,
+    pub omit_temperature: bool,
+}
+
+/// OpenAI's reasoning families, which think even when not asked to.
+fn is_openai_reasoning_model(model: &str) -> bool {
+    model.starts_with("gpt-5")
+        || model.starts_with("gpt-6")
+        || model
+            .strip_prefix('o')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+pub(crate) fn responses(
+    provider: &ProviderConfig,
+    model: &str,
+    effort: Option<Effort>,
+    max_tokens: u32,
+) -> ResponsesThinking {
+    let official = vendor(&provider.base_url) == Vendor::Openai;
+    let reasons = official && is_openai_reasoning_model(model);
+    let active = effort.is_some_and(|effort| effort != Effort::Off);
+    let mut out = ResponsesThinking {
+        effort: effort.map(|effort| crate::responses::level(effort, model)),
+        wants_summary: active || (effort.is_none() && reasons),
+        max_tokens,
+        omit_temperature: official && (active || (effort.is_none() && reasons)),
+    };
+    // The limit covers reasoning too, and unset effort means medium.
+    if official {
+        let room = effort.or(reasons.then_some(Effort::Medium));
+        if let Some(room) = room {
+            out.max_tokens = with_headroom(max_tokens, room, ADAPTIVE_OUTPUT_CAP);
+        }
+    }
     out
 }
 
@@ -461,6 +510,31 @@ mod tests {
             ..ProviderConfig::default()
         };
         openai(&provider, Some(effort), 4096)
+    }
+
+    #[test]
+    fn official_reasoning_models_get_summaries_and_room_without_effort() {
+        let at = |url: &str, model: &str, effort| {
+            let provider = ProviderConfig {
+                base_url: url.into(),
+                ..ProviderConfig::default()
+            };
+            responses(&provider, model, effort, 4096)
+        };
+        let official = "https://api.openai.com/v1";
+        let unset = at(official, "gpt-6-sol", None);
+        assert!(unset.wants_summary && unset.omit_temperature);
+        assert_eq!((unset.effort, unset.max_tokens), (None, 4096 + 8_192));
+        let plain = at(official, "gpt-4.1", None);
+        assert!(!plain.wants_summary && !plain.omit_temperature);
+        assert_eq!(plain.max_tokens, 4096);
+        let local = at("http://localhost:1/v1", "gpt-6-sol", None);
+        assert!(!local.wants_summary);
+        assert_eq!(local.max_tokens, 4096);
+        let max = |model| at(official, model, Some(Effort::Max)).effort;
+        assert_eq!(max("gpt-5.4"), Some("xhigh"));
+        assert_eq!(max("gpt-6-sol"), Some("max"));
+        assert_eq!(at(official, "o3", Some(Effort::Off)).effort, Some("none"));
     }
 
     #[test]
