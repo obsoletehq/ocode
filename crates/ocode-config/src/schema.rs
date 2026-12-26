@@ -434,6 +434,7 @@ pub enum WebRenderer {
     Auto,
     Http,
     Moli,
+    Blood,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -450,6 +451,7 @@ pub struct WebConfig {
     pub allow_domains: Vec<String>,
     pub renderer: WebRenderer,
     pub moli_bin: String,
+    pub blood_bin: String,
 }
 
 impl Default for WebConfig {
@@ -472,6 +474,7 @@ impl Default for WebConfig {
             ],
             renderer: WebRenderer::Auto,
             moli_bin: "moli".into(),
+            blood_bin: "blood-browser".into(),
         }
     }
 }

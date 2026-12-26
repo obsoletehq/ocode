@@ -275,52 +275,96 @@ impl WebClient {
 
     pub async fn fetch(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
         let parsed = validate_url(url, self.config.block_private_ips)?;
-        if self.config.renderer == WebRenderer::Moli {
-            return self.fetch_with_moli(url, max_bytes).await;
+        match self.config.renderer {
+            WebRenderer::Moli => return self.fetch_with_moli(url, max_bytes).await,
+            WebRenderer::Blood => return self.fetch_with_blood(url, max_bytes).await,
+            WebRenderer::Http => return self.fetch_http(parsed, url, max_bytes).await,
+            WebRenderer::Auto => {}
         }
         let page = self.fetch_http(parsed, url, max_bytes).await;
-        if self.config.renderer == WebRenderer::Http {
-            return page;
-        }
         match page {
             Ok(page) if !needs_render(&page) => Ok(page),
-            Ok(page) => match self.fetch_with_moli(url, max_bytes).await {
-                Ok(rendered) if rendered.markdown.len() > page.markdown.len() => Ok(rendered),
-                _ => Ok(page),
-            },
-            Err(error) => match self.fetch_with_moli(url, max_bytes).await {
-                Ok(rendered) => Ok(rendered),
-                Err(_) => Err(error),
-            },
+            Ok(page) => Ok(self
+                .render_externally(url, max_bytes, Some(page.clone()))
+                .await
+                .unwrap_or(page)),
+            Err(error) => self
+                .render_externally(url, max_bytes, None)
+                .await
+                .map_err(|_| error),
         }
     }
 
+    async fn render_externally(
+        &self,
+        url: &str,
+        max_bytes: Option<usize>,
+        baseline: Option<FetchedPage>,
+    ) -> Result<FetchedPage> {
+        let (blood, moli) = tokio::join!(
+            self.fetch_with_blood(url, max_bytes),
+            self.fetch_with_moli(url, max_bytes)
+        );
+        let baseline_len = baseline.as_ref().map_or(0, |page| page.markdown.len());
+        let mut best: Option<FetchedPage> = None;
+        let mut last_error = OcodeError::Tool(format!("no external renderer could fetch {url}"));
+        for rendered in [blood, moli] {
+            match rendered {
+                Ok(page) if page.markdown.trim().chars().count() < MIN_RENDERED_CHARS => {
+                    last_error =
+                        OcodeError::Tool(format!("renderer returned too little content for {url}"));
+                }
+                Ok(page) if page.markdown.len() <= baseline_len => {}
+                Ok(page) => {
+                    if best
+                        .as_ref()
+                        .is_none_or(|current| page.markdown.len() > current.markdown.len())
+                    {
+                        best = Some(page);
+                    }
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        best.ok_or(last_error)
+    }
+
     async fn fetch_with_moli(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
+        let args = ["fetch", "--dump", "markdown", "--wait", "done", url];
+        self.fetch_with_renderer(&self.config.moli_bin, &args, url, max_bytes)
+            .await
+    }
+
+    async fn fetch_with_blood(&self, url: &str, max_bytes: Option<usize>) -> Result<FetchedPage> {
+        let args = ["markdown", url];
+        self.fetch_with_renderer(&self.config.blood_bin, &args, url, max_bytes)
+            .await
+    }
+
+    async fn fetch_with_renderer(
+        &self,
+        binary: &str,
+        args: &[&str],
+        url: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<FetchedPage> {
         let limit = max_bytes
             .unwrap_or(self.config.fetch_max_bytes)
             .min(self.config.fetch_max_bytes);
         let output = tokio::time::timeout(
             Duration::from_millis(self.config.fetch_timeout_ms.max(1)),
-            tokio::process::Command::new(&self.config.moli_bin)
-                .args(["fetch", "--dump", "markdown", "--wait", "done", url])
+            tokio::process::Command::new(binary)
+                .args(args)
                 .stdin(std::process::Stdio::null())
                 .output(),
         )
         .await
-        .map_err(|_| {
-            OcodeError::Tool(format!("{} timed out fetching {url}", self.config.moli_bin))
-        })?
-        .map_err(|error| {
-            OcodeError::Tool(format!(
-                "{} could not render {url}: {error}",
-                self.config.moli_bin
-            ))
-        })?;
+        .map_err(|_| OcodeError::Tool(format!("{binary} timed out fetching {url}")))?
+        .map_err(|error| OcodeError::Tool(format!("{binary} could not render {url}: {error}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(OcodeError::Tool(format!(
-                "{} exited with {} for {url}: {}",
-                self.config.moli_bin,
+                "{binary} exited with {} for {url}: {}",
                 output.status,
                 stderr.trim()
             )));
@@ -388,7 +432,8 @@ impl WebClient {
     }
 }
 
-const MIN_RENDER_CHARS: usize = 400;
+const MIN_RENDER_CHARS: usize = 6_000;
+const MIN_RENDERED_CHARS: usize = 500;
 
 fn needs_render(page: &FetchedPage) -> bool {
     page.html && page.markdown.chars().count() < MIN_RENDER_CHARS
@@ -1385,6 +1430,8 @@ mod tests {
         config.optimization.rtk_enabled = false;
         config.web.enabled = true;
         config.web.renderer = WebRenderer::Http;
+        config.web.moli_bin = "/nonexistent/moli-binary".into();
+        config.web.blood_bin = "/nonexistent/blood-browser".into();
         config.web.block_private_ips = false;
         config.web.searxng_url = base_url.to_owned();
         config.web.allow_domains = vec!["127.0.0.1".into()];
@@ -1945,15 +1992,13 @@ mod tests {
         assert_eq!(server.await.unwrap(), 1);
     }
 
-    #[tokio::test]
-    async fn fetch_renders_with_moli_when_http_is_blocked() {
-        let (base, server) =
-            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-moli");
+    fn fake_renderer(dir: &Path, name: &str, body: &str) -> String {
+        let script = dir.join(name);
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf '# Rendered\\n\\nForecast: light rain tomorrow\\n'\n",
+            format!(
+                "#!/bin/sh\ni=0\nwhile [ $i -lt 12 ]; do printf '%s' '{body}'; i=$((i+1)); done\n"
+            ),
         )
         .unwrap();
         #[cfg(unix)]
@@ -1961,9 +2006,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        script.display().to_string()
+    }
+
+    #[tokio::test]
+    async fn fetch_renders_with_moli_when_http_is_blocked() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let moli_bin = fake_renderer(
+            dir.path(),
+            "fake-moli",
+            "# Rendered. Forecast: light rain tomorrow with winds picking up before evening. ",
+        );
         let mut config = local_config(&base);
         config.web.renderer = WebRenderer::Auto;
-        config.web.moli_bin = script.display().to_string();
+        config.web.moli_bin = moli_bin;
         let client = WebClient::new(config.web.clone());
         let page = client
             .fetch(&format!("{base}/blocked"), None)
@@ -2078,6 +2136,198 @@ mod tests {
             .await
             .unwrap();
         assert!(full.content.contains("Third sentence"), "{}", full.content);
+        assert_eq!(server.await.unwrap(), 1);
+    }
+    #[tokio::test]
+    async fn fetch_renders_with_blood_when_moli_is_missing() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blood_bin = fake_renderer(
+            dir.path(),
+            "fake-blood",
+            "# Blood page. Forecast: drizzle tomorrow with low cloud over the hills until midnight. ",
+        );
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.blood_bin = blood_bin;
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("Forecast: drizzle tomorrow"),
+            "{}",
+            page.markdown
+        );
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_skips_a_renderer_that_outputs_nothing() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blood = dir.path().join("fake-blood");
+        std::fs::write(&blood, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blood, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let moli_bin = fake_renderer(
+            dir.path(),
+            "fake-moli",
+            "Moli page body with the full forecast for the week ahead. ",
+        );
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.blood_bin = blood.display().to_string();
+        config.web.moli_bin = moli_bin;
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("Moli page body"),
+            "{}",
+            page.markdown
+        );
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn blood_renderer_can_be_forced_without_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-blood");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'blood markdown only'\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config("http://127.0.0.1:1");
+        config.web.renderer = WebRenderer::Blood;
+        config.web.blood_bin = script.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch("https://example.com", None).await.unwrap();
+        assert_eq!(page.markdown, "blood markdown only");
+    }
+
+    #[tokio::test]
+    async fn auto_render_renders_a_short_extraction_instead_of_trusting_it() {
+        let filler = "Weather in Chernivtsi stays cold and damp through the whole week. ".repeat(8);
+        let html = format!(
+            "<html><head><title>Forecast</title></head><body><main><p>{filler}</p></main></body></html>"
+        );
+        let (base, server) = spawn_http_server(vec![(200, "text/html".into(), html)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-blood");
+        let body = "Rendered outlook: snow on Friday morning with strong wind. ".repeat(20);
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat <<'EOF'\n# Forecast\n\n{body}\nEOF\n"),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.blood_bin = script.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client.fetch(&format!("{base}/thin"), None).await.unwrap();
+        assert!(
+            page.markdown
+                .contains("Rendered outlook: snow on Friday morning"),
+            "{}",
+            page.markdown
+        );
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_picks_the_longest_readable_renderer() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("moli-ran");
+        let blood_bin = fake_renderer(
+            dir.path(),
+            "fake-blood",
+            "Blood page forecast: drizzle tomorrow with a biting wind. ",
+        );
+        let moli = dir.path().join("fake-moli");
+        std::fs::write(
+            &moli,
+            format!(
+                "#!/bin/sh\ntouch {}\ni=0\nwhile [ $i -lt 12 ]; do printf '%s' 'Moli page forecast: heavy snow on Friday morning with a strong wind. '; i=$((i+1)); done\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&moli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.blood_bin = blood_bin;
+        config.web.moli_bin = moli.display().to_string();
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("heavy snow on Friday morning"),
+            "{}",
+            page.markdown
+        );
+        assert!(marker.exists(), "auto never ran moli");
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_ignores_a_short_block_page_from_a_renderer() {
+        let (base, server) =
+            spawn_http_server(vec![(403, "text/html".into(), "Forbidden".into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let blood = dir.path().join("fake-blood");
+        std::fs::write(
+            &blood,
+            "#!/bin/sh\nprintf 'SORRY Something went wrong on our end'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&blood, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let moli_bin = fake_renderer(
+            dir.path(),
+            "fake-moli",
+            "Moli page forecast: clear skies and light wind through the afternoon. ",
+        );
+        let mut config = local_config(&base);
+        config.web.renderer = WebRenderer::Auto;
+        config.web.blood_bin = blood.display().to_string();
+        config.web.moli_bin = moli_bin;
+        let client = WebClient::new(config.web.clone());
+        let page = client
+            .fetch(&format!("{base}/blocked"), None)
+            .await
+            .unwrap();
+        assert!(
+            page.markdown.contains("clear skies and light wind"),
+            "{}",
+            page.markdown
+        );
         assert_eq!(server.await.unwrap(), 1);
     }
 }
