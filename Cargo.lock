@@ -1743,9 +1743,30 @@ dependencies = [
 name = "ocode-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "blake3",
+ "futures-util",
+ "getrandom 0.3.4",
+ "ignore",
+ "ocode-claude",
+ "ocode-config",
  "ocode-core",
+ "ocode-git",
+ "ocode-llm",
+ "ocode-protocol",
+ "ocode-runtime",
+ "ocode-tools",
+ "reqwest",
+ "rusqlite",
  "rust-embed",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml",
 ]
 
 [[package]]
