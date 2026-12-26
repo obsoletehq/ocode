@@ -29,6 +29,7 @@ pub struct PolicyEngine {
     workspace_root: PathBuf,
     secret_env_keys: Vec<String>,
     rules: Mutex<Vec<PermissionRule>>,
+    mode: Mutex<PolicyMode>,
 }
 
 impl PolicyEngine {
@@ -45,6 +46,7 @@ impl PolicyEngine {
             .collect();
         rules.extend(load_rules(&root));
         Self {
+            mode: Mutex::new(config.mode),
             config,
             workspace_root: root,
             secret_env_keys,
@@ -77,8 +79,17 @@ impl PolicyEngine {
         })
     }
 
+    pub fn mode(&self) -> PolicyMode {
+        *self.mode.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Takes effect for every check made after the call, including in a running session.
+    pub fn set_mode(&self, mode: PolicyMode) {
+        *self.mode.lock().unwrap_or_else(|error| error.into_inner()) = mode;
+    }
+
     pub fn is_bypass(&self) -> bool {
-        self.config.mode == PolicyMode::Bypass
+        self.mode() == PolicyMode::Bypass
     }
 
     pub fn approval_timeout_ms(&self) -> u64 {
@@ -105,6 +116,24 @@ impl PolicyEngine {
     }
 
     pub fn check_path_for(&self, tool: &str, path: &Path, write: bool) -> PolicyDecision {
+        if write {
+            let subject = self.path_subject(path);
+            match self.mode() {
+                PolicyMode::Plan => {
+                    return PolicyDecision::Deny(format!("plan mode is read-only: {subject}"));
+                }
+                PolicyMode::Ask => match self.rule_decision(tool, &subject) {
+                    Some(decision) => return decision,
+                    None => {
+                        return PolicyDecision::Ask(
+                            ApprovalCategory::PermissionRule,
+                            format!("ask mode: {tool} {subject}"),
+                        );
+                    }
+                },
+                PolicyMode::Safe | PolicyMode::Bypass => {}
+            }
+        }
         if let Some(decision) = self.rule_decision(tool, &self.path_subject(path)) {
             return decision;
         }
@@ -148,10 +177,22 @@ impl PolicyEngine {
                 ));
             }
         }
+        let mode = self.mode();
+        if mode == PolicyMode::Plan {
+            return PolicyDecision::Deny(format!("plan mode does not run commands: {command}"));
+        }
         if let Some(decision) = self.rule_decision(tool, command) {
             return decision;
         }
-        self.check_command_depth(command, 0)
+        match (mode, self.check_command_depth(command, 0)) {
+            (PolicyMode::Ask, PolicyDecision::Allow) => PolicyDecision::Ask(
+                ApprovalCategory::PermissionRule,
+                format!("ask mode: {tool}: {command}"),
+            ),
+            (PolicyMode::Plan | PolicyMode::Ask | PolicyMode::Safe | PolicyMode::Bypass, other) => {
+                other
+            }
+        }
     }
 
     pub fn check_web_access(&self, domain: &str, allow_domains: &[String]) -> PolicyDecision {
@@ -1022,5 +1063,27 @@ allow shell: git push *
             engine.check_web_access_for("web_search", "wttr.in", &[]),
             PolicyDecision::Ask(ApprovalCategory::WebAccess, _)
         ));
+    }
+
+    #[test]
+    fn mode_changes_apply_to_later_checks() {
+        let (_dir, root, _outside) = workspace();
+        let engine = policy_engine(PolicyMode::Safe, &root);
+        assert_eq!(engine.check_command("ls"), PolicyDecision::Allow);
+        engine.set_mode(PolicyMode::Ask);
+        assert!(matches!(
+            engine.check_command("ls"),
+            PolicyDecision::Ask(..)
+        ));
+        engine.set_mode(PolicyMode::Plan);
+        assert_eq!(engine.mode(), PolicyMode::Plan);
+        assert!(matches!(
+            engine.check_path(Path::new("sub/file"), true),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            engine.check_path(Path::new("sub/file"), false),
+            PolicyDecision::Allow
+        );
     }
 }
