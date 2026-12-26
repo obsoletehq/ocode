@@ -1,8 +1,8 @@
 //! Which projects the user allowed to start their own MCP servers and hooks.
 //!
 //! The record lives in the global ocode directory, keyed by the canonical project path, and holds
-//! a hash of the project's `mcp`, `hooks` and `policy` sections and of its permission and Claude
-//! Code files: changing any of them requires trusting again. Rules the user saves live in the
+//! a hash of the project's `mcp` and `hooks` sections, every other setting held back until trust
+//! (`Config::project_gated`) and its permission and Claude Code files: changing any of them requires trusting again. Rules the user saves live in the
 //! global directory too, so saving one never changes that hash.
 
 use std::collections::BTreeMap;
@@ -42,6 +42,21 @@ pub fn is_config_trusted(project_root: &Path, config: &Config) -> bool {
     check(&store_path(), project_root, config)
 }
 
+/// Like [`trust`], writing the record into `dir` instead of the global ocode directory.
+pub fn trust_in(dir: &Path, project_root: &Path) -> Result<()> {
+    record(
+        &dir.join(STORE_FILE),
+        project_root,
+        &load_project(project_root)?,
+    )
+}
+
+/// Identifies exactly what [`trust`] would record, so a consent screen can tell whether anything
+/// changed since it was shown.
+pub fn fingerprint(project_root: &Path, config: &Config) -> Result<String> {
+    hash(project_root, config)
+}
+
 /// Where the rules a user saved for this project are kept, inside `dir`.
 pub fn user_rules_path(dir: &Path, project_root: &Path) -> PathBuf {
     let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
@@ -59,8 +74,10 @@ pub fn trust(project_root: &Path) -> Result<()> {
     record(&store_path(), project_root, &load_project(project_root)?)
 }
 
+const STORE_FILE: &str = "trusted_projects.json";
+
 fn store_path() -> PathBuf {
-    app_data_dir().join("trusted_projects.json")
+    app_data_dir().join(STORE_FILE)
 }
 
 fn load_project(project_root: &Path) -> Result<Config> {
@@ -85,8 +102,8 @@ fn hash(project_root: &Path, config: &Config) -> Result<String> {
         &config.project_mcp,
         &config.project_hooks,
     ))?);
-    if let Some(policy) = &config.project_policy {
-        hasher.update(&serde_json::to_vec(policy)?);
+    if let Some(gated) = &config.project_gated {
+        hasher.update(&serde_json::to_vec(gated)?);
     }
     for name in project_trust_files(project_root) {
         let content = std::fs::read(project_root.join(name))?;

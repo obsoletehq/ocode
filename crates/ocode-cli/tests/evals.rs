@@ -261,8 +261,20 @@ global_db = ".ocode/taste-global.db"
     )
 }
 
+/// The binary on a project the user trusted, with its own ocode home.
+fn ocode(project: &std::path::Path) -> tokio::process::Command {
+    let home = project.join("home");
+    ocode_config::trust::trust_in(&home, project).unwrap();
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"));
+    command
+        .env("OCODE_HOME", home)
+        .arg("--project")
+        .arg(project);
+    command
+}
+
 fn build_config(base_url: &str, gh_cli: &str) -> Arc<Config> {
-    Arc::new(Config::from_toml_str("", &project_toml(base_url, gh_cli)).unwrap())
+    Arc::new(Config::from_toml_str(&project_toml(base_url, gh_cli), "").unwrap())
 }
 
 fn test_key() {
@@ -576,9 +588,7 @@ async fn serve_protocol_drives_task_and_replays_session() {
     )
     .unwrap();
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("serve")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -674,9 +684,7 @@ async fn chat_keeps_context_between_turns() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -723,9 +731,7 @@ async fn run_command_shows_prefixed_tool_line_and_prints_answer_once() {
     )
     .unwrap();
 
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "create hello.txt"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -773,9 +779,7 @@ async fn run_command_truncates_long_command_with_ellipsis() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "run a long command"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -821,9 +825,7 @@ async fn chat_formats_tool_calls_with_prefix() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -878,9 +880,7 @@ async fn agent_nudges_past_decision_menu_instead_of_stopping() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "just do it"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -965,9 +965,7 @@ async fn chat_pauses_on_question_without_running_tools() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -1027,9 +1025,7 @@ async fn chat_sessions_persist_and_resume() {
     )
     .unwrap();
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -1054,9 +1050,7 @@ async fn chat_sessions_persist_and_resume() {
         .unwrap()
         .unwrap();
 
-    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let listed = ocode(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1069,9 +1063,7 @@ async fn chat_sessions_persist_and_resume() {
     assert_eq!(list[0]["title"], "remember the word pineapple");
     let session_id = list[0]["id"].as_str().unwrap().to_owned();
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .args(["chat", "--resume", &session_id])
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -1117,9 +1109,7 @@ async fn plan_profile_blocks_edits_and_agents_md_is_injected() {
         "PROJECT-RULE-XYZ: never write outside src.\n",
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "--agent", "plan", "write hello.txt"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1175,9 +1165,7 @@ async fn skill_tool_loads_skill_markdown() {
         "SKILL-CONTENT-ABC: do the demo.\n",
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "use the demo skill"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1226,9 +1214,7 @@ async fn project_permission_rules_deny_one_shell_command_and_allow_the_other() {
         project_toml(&mock.base_url, "gh")
     );
     std::fs::write(dir.path().join(".ocode/config.toml"), toml).unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "run two commands"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1293,9 +1279,7 @@ async fn chat_undo_restores_the_working_tree_before_the_turn() {
     git(&["add", "-A"]);
     git(&["commit", "-qm", "init"]);
 
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -1345,9 +1329,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let mut child = ocode(dir.path())
         .arg("chat")
         .env("OCODE_TEST_API_KEY", "test-key")
         .stdin(std::process::Stdio::piped())
@@ -1371,9 +1353,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .await
         .unwrap()
         .unwrap();
-    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let listed = ocode(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1385,9 +1365,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         .unwrap()
         .to_owned();
 
-    let continuation = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let continuation = ocode(dir.path())
         .args(["run", "--session", &session_id, "what word did I say?"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1405,9 +1383,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         assert!(resumed.contains("what word did I say?"), "{resumed}");
     }
 
-    let rename = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let rename = ocode(dir.path())
         .args(["session", "rename", &session_id, "pineapple talk"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1418,9 +1394,7 @@ async fn run_with_session_continues_a_saved_chat_and_session_rename_works() {
         "stderr: {}",
         String::from_utf8_lossy(&rename.stderr)
     );
-    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let listed = ocode(dir.path())
         .args(["session", "list", "--json"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1465,9 +1439,7 @@ async fn background_subagent_reports_back_into_the_conversation() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "delegate the side job"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1501,9 +1473,7 @@ async fn run_writes_an_event_journal_for_each_task() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "say hello"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1555,9 +1525,7 @@ async fn run_nudges_the_model_when_it_claims_it_cannot_search() {
         project_toml(&mock.base_url, "gh"),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(dir.path())
+    let output = ocode(dir.path())
         .args(["run", "weather by my ip"])
         .env("OCODE_TEST_API_KEY", "test-key")
         .output()
@@ -1586,9 +1554,7 @@ async fn run_nudges_the_model_when_it_claims_it_cannot_search() {
 #[tokio::test]
 async fn serve_exits_after_a_shutdown_command() {
     let project = tempfile::tempdir().unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ocode"))
-        .arg("--project")
-        .arg(project.path())
+    let mut child = ocode(project.path())
         .arg("serve")
         .env("OCODE_HOME", project.path().join("home"))
         .stdin(std::process::Stdio::piped())

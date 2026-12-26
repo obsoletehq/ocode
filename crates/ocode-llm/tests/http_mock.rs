@@ -229,7 +229,7 @@ temperature = 0.2
 max_tokens = 2048
 "#
     );
-    Config::from_toml_str("", &toml).unwrap()
+    Config::from_toml_str(&toml, "").unwrap()
 }
 
 fn anthropic_config(base_url: &str, key_env: &str) -> Config {
@@ -255,7 +255,7 @@ temperature = 0.2
 max_tokens = 512
 "#
     );
-    Config::from_toml_str("", &toml).unwrap()
+    Config::from_toml_str(&toml, "").unwrap()
 }
 
 fn request() -> CompletionRequest {

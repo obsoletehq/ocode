@@ -146,12 +146,13 @@ pub struct Config {
     /// Hooks from the project file. Untrusted: use [`Config::effective_hooks`].
     #[serde(skip)]
     pub project_hooks: HooksConfig,
-    /// The `[policy]` table of the project file, as written.
+    /// What the project file asks for that only applies once it is trusted: its `[policy]` and
+    /// whatever chooses where credentials go, which program runs or which outside file is used.
     #[serde(skip)]
-    pub project_policy: Option<toml::Value>,
-    /// `policy` as it is once the project is trusted.
+    pub project_gated: Option<toml::Value>,
+    /// This config with everything in `project_gated` applied.
     #[serde(skip)]
-    pub trusted_policy: Option<PolicyConfig>,
+    pub trusted_view: Option<Box<Config>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -641,7 +642,7 @@ impl Config {
     pub fn has_project_extensions(&self) -> bool {
         !self.project_mcp.servers.is_empty()
             || !self.project_hooks.is_empty()
-            || self.project_policy.is_some()
+            || self.project_gated.is_some()
     }
 
     pub fn resolve_project_path(
