@@ -45,7 +45,8 @@ A track edits only its own paths. Anything else goes through the integrator.
 
 `deny` rules and `deny_commands` still refuse in `bypass` unless `ignore_deny_on_bypass` is set.
 A refusal is not a question. The mode can change while a session is running.
-`PolicyEngine::mode()` and `PolicyEngine::set_mode(PolicyMode)` take `&self`.
+`PolicyEngine::mode()` and `PolicyEngine::set_mode(PolicyMode)` take `&self`. Use `mode()`, not
+`config.policy.mode`, for anything decided while a session runs.
 
 An allow rule covers a compound command only when every segment is allowed on its own.
 
@@ -65,6 +66,10 @@ For chat, `task_id` equals the session id.
 - `todos.updated {task_id, items}`
 - `subagent.status {task_id, agent_id, goal, status}`
 - `session.renamed {task_id, title}`
+
+`stop` is `ocode_core::AgentStop` (`completed`, `max_steps`, `paused_budget`, `cancelled`,
+`awaiting_input`, `failed`); todo items are `ocode_core::TodoItem`. Live tool output goes through
+`ToolContext::output`.
 
 `tool.call` gains nothing; `approval.request` gains optional `tool` and `rule_preview`.
 
@@ -102,7 +107,11 @@ command = "./check.sh"
 ```
 
 A project config is untrusted input: MCP servers and hooks that come from a project file run only
-after the user trusted that project.
+after the user trusted that project. They are loaded into `Config::project_mcp` and
+`Config::project_hooks`, never into `mcp` and `hooks`; get the runnable set from
+`Config::mcp_servers(trusted)` and `Config::effective_hooks(trusted)`, with `trusted` from
+`ocode_config::trust::is_config_trusted(root, &config)`. `trust::trust(root)` records a hash of
+both sections, so editing them asks again. A project file cannot set `cli_bin`.
 
 ### Claude plan provider
 
@@ -118,8 +127,12 @@ Claude Code client. `ANTHROPIC_API_KEY` is removed from the child environment so
 - `send(&mut self, input: &str) -> Result<AgentStop>`
 - `handle(&self) -> ChatHandle` where `ChatHandle: Clone + Send + Sync` has `interrupt()`,
   `steer(text)`, `set_mode(PolicyMode)`, `mode()`
-- `set_model(&mut self, provider: &str, model: &str, effort: Option<Effort>)`
-- `compact(&mut self, instructions: Option<&str>)`, `context_usage(&self)`, `messages(&self)`
+- `set_model(&mut self, provider: &str, model: &str, effort: Option<Effort>) -> Result<()>`
+- `compact(&mut self, instructions: Option<&str>) -> Result<CompactionOutcome>`,
+  `context_usage(&self) -> ContextUsage`, `messages(&self) -> &[Message]`
+
+The Claude side is `ocode_claude::ClaudeSession`; `ClaudeSession::control()` returns a cloneable
+handle that changes mode or steers while `run_turn` holds the session.
 
 An interrupt ends the turn, keeps the session usable and leaves a valid transcript: every tool call
 has a result.
