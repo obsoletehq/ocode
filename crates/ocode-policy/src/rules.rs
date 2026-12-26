@@ -64,34 +64,80 @@ impl PermissionRule {
     }
 }
 
+/// `*` matches any run, `?` any one character; a backslash makes `*`, `?` or `\` literal.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let pattern: Vec<char> = pattern.chars().collect();
+    let pattern = pattern_tokens(pattern);
     let text: Vec<char> = text.chars().collect();
     let (mut pattern_index, mut text_index) = (0usize, 0usize);
     let mut backtrack: Option<usize> = None;
     let mut mark = 0usize;
     while text_index < text.len() {
-        if pattern_index < pattern.len()
-            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
-        {
-            pattern_index += 1;
-            text_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-            backtrack = Some(pattern_index);
-            mark = text_index;
-            pattern_index += 1;
-        } else if let Some(star) = backtrack {
-            mark += 1;
-            text_index = mark;
-            pattern_index = star + 1;
-        } else {
-            return false;
+        match pattern.get(pattern_index) {
+            Some(Token::Any) => {
+                pattern_index += 1;
+                text_index += 1;
+            }
+            Some(Token::Literal(ch)) if *ch == text[text_index] => {
+                pattern_index += 1;
+                text_index += 1;
+            }
+            Some(Token::Star) => {
+                backtrack = Some(pattern_index);
+                mark = text_index;
+                pattern_index += 1;
+            }
+            _ => match backtrack {
+                Some(star) => {
+                    mark += 1;
+                    text_index = mark;
+                    pattern_index = star + 1;
+                }
+                None => return false,
+            },
         }
     }
-    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
-        pattern_index += 1;
+    pattern[pattern_index..]
+        .iter()
+        .all(|token| *token == Token::Star)
+}
+
+#[derive(PartialEq)]
+enum Token {
+    Star,
+    Any,
+    Literal(char),
+}
+
+fn pattern_tokens(pattern: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        tokens.push(match ch {
+            '*' => Token::Star,
+            '?' => Token::Any,
+            '\\' => match chars.next_if(|next| matches!(next, '*' | '?' | '\\')) {
+                Some(literal) => Token::Literal(literal),
+                None => Token::Literal(ch),
+            },
+            other => Token::Literal(other),
+        });
     }
-    pattern_index == pattern.len()
+    tokens
+}
+
+pub(crate) fn escape_pattern(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+pub(crate) fn is_command_tool(tool: &str) -> bool {
+    matches!(tool, "shell" | "exec_cmd")
 }
 
 pub fn evaluate(rules: &[PermissionRule], tool: &str, subject: &str) -> Option<RuleEffect> {
@@ -100,32 +146,6 @@ pub fn evaluate(rules: &[PermissionRule], tool: &str, subject: &str) -> Option<R
         .rev()
         .find(|rule| rule.matches(tool, subject))
         .map(|rule| rule.effect)
-}
-
-pub fn always_rule(tool: &str, subject: &str) -> PermissionRule {
-    let pattern = if is_command_tool(tool) {
-        command_pattern(subject)
-    } else {
-        subject.to_owned()
-    };
-    PermissionRule {
-        effect: RuleEffect::Allow,
-        tool: tool.to_owned(),
-        pattern,
-    }
-}
-
-fn is_command_tool(tool: &str) -> bool {
-    matches!(tool, "shell" | "exec_cmd")
-}
-
-fn command_pattern(subject: &str) -> String {
-    let tokens: Vec<&str> = subject.split_whitespace().collect();
-    match tokens.as_slice() {
-        [] => "*".to_owned(),
-        [program] => format!("{program} *"),
-        [program, sub, ..] => format!("{program} {sub} *"),
-    }
 }
 
 pub fn rules_path(root: &Path) -> PathBuf {
@@ -211,15 +231,10 @@ mod tests {
     }
 
     #[test]
-    fn always_rule_widens_commands_and_keeps_paths_exact() {
-        assert_eq!(
-            always_rule("shell", "git status --short").render(),
-            "allow shell: git status *"
-        );
-        assert_eq!(always_rule("shell", "ls").render(), "allow shell: ls *");
-        assert_eq!(
-            always_rule("edit", "src/main.rs").render(),
-            "allow edit: src/main.rs"
-        );
+    fn escaped_wildcards_are_literal() {
+        assert!(wildcard_match(&escape_pattern("rm -rf *"), "rm -rf *"));
+        assert!(!wildcard_match(&escape_pattern("rm -rf *"), "rm -rf /home"));
+        assert!(!wildcard_match(&escape_pattern("a?"), "ab"));
+        assert!(wildcard_match(r"src\windows", r"src\windows"));
     }
 }
