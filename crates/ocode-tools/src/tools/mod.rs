@@ -10,11 +10,14 @@ mod todo_tools;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ocode_core::{ApprovalDecision, ToolCall, ToolResult};
-use ocode_policy::PolicyDecision;
+use async_trait::async_trait;
 
-use crate::{ApprovalRequest, ToolContext, ToolRegistry};
+use ocode_core::{ApprovalDecision, Result, ToolCall, ToolResult, ToolSpec};
+use ocode_policy::{PolicyDecision, PolicyEngine};
+
+use crate::{ApprovalBroker, ApprovalRequest, Tool, ToolContext, ToolRegistry};
 
 pub fn register_builtins(registry: &mut ToolRegistry) {
     registry.register(Box::new(fs::ReadFileTool));
@@ -41,6 +44,76 @@ pub fn register_builtins(registry: &mut ToolRegistry) {
     crate::web::register_web_tools(registry);
     #[cfg(feature = "computer-use")]
     crate::computer_use::register_computer_use(registry);
+    registry.tools = std::mem::take(&mut registry.tools)
+        .into_iter()
+        .map(|(spec, tool)| (spec, Box::new(ModeGate(tool)) as Box<dyn Tool>))
+        .collect();
+}
+
+/// Every approval a built-in tool raises goes through here, so that bypass mode never asks and a
+/// mode change applies to the very next question.
+struct ModeAwareBroker {
+    policy: Arc<PolicyEngine>,
+    ask: Arc<dyn ApprovalBroker>,
+}
+
+#[async_trait]
+impl ApprovalBroker for ModeAwareBroker {
+    async fn request(&self, request: ApprovalRequest) -> ApprovalDecision {
+        if self.policy.is_bypass() {
+            return ApprovalDecision::Approve;
+        }
+        self.ask.request(request).await
+    }
+}
+
+/// Applies the permission mode around a tool, including tools that never consult the policy.
+struct ModeGate(Box<dyn Tool>);
+
+#[async_trait]
+impl Tool for ModeGate {
+    fn spec(&self) -> ToolSpec {
+        self.0.spec()
+    }
+
+    async fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let gated = ToolContext {
+            workspace_root: ctx.workspace_root.clone(),
+            project_root: ctx.project_root.clone(),
+            config: ctx.config.clone(),
+            policy: ctx.policy.clone(),
+            executor: ctx.executor.clone(),
+            approval: Arc::new(ModeAwareBroker {
+                policy: ctx.policy.clone(),
+                ask: ctx.approval.clone(),
+            }),
+            taste: ctx.taste.clone(),
+            todos: ctx.todos.clone(),
+            output: ctx.output.clone(),
+        };
+        if let Some(refused) = authorize_tool(&gated, call).await {
+            return Ok(refused);
+        }
+        self.0.execute(call, &gated).await
+    }
+}
+
+/// Checks for tools whose effect is not described by a path or a command they pass on.
+async fn authorize_tool(ctx: &ToolContext, call: &ToolCall) -> Option<ToolResult> {
+    match call.name.as_str() {
+        // The config holds the permission mode and rules, whichever layer is being written.
+        "config_set" => {
+            let config = ctx.project_root.join(".ocode").join("config.toml");
+            authorize_path(ctx, call, &config, true).await
+        }
+        "ui_action" => match ctx.policy.check_mutating_tool(&call.name) {
+            PolicyDecision::Deny(reason) => {
+                Some(error_result(call, format!("policy denied: {reason}")))
+            }
+            PolicyDecision::Allow | PolicyDecision::Ask(..) => None,
+        },
+        _ => None,
+    }
 }
 
 pub(crate) fn error_result(call: &ToolCall, message: impl Into<String>) -> ToolResult {
@@ -123,7 +196,11 @@ pub(crate) async fn authorize_command(
     call: &ToolCall,
     command: &str,
 ) -> Option<ToolResult> {
-    match ctx.policy.check_command_for(&call.name, command) {
+    let cwd = ["cwd", "workdir"]
+        .iter()
+        .find_map(|key| call.input.get(*key).and_then(serde_json::Value::as_str))
+        .map_or_else(|| ctx.workspace_root.clone(), |raw| resolve_path(ctx, raw));
+    match ctx.policy.check_command_in(&call.name, command, &cwd) {
         PolicyDecision::Allow => None,
         PolicyDecision::Deny(reason) => {
             Some(error_result(call, format!("policy denied: {reason}")))
@@ -154,8 +231,8 @@ pub(crate) fn approval_outcome(
     if decision != ApprovalDecision::ApproveAlways {
         return approval_failure(call, decision, reason);
     }
-    let subject = subject?;
-    let rule = ocode_policy::always_rule(&call.name, subject);
+    // Risky and compound subjects get no standing rule; the approval holds for this call only.
+    let rule = ocode_policy::suggest_rule(&call.name, subject?)?;
     match ctx.policy.allow_always(&rule) {
         Ok(()) => None,
         Err(error) => Some(error_result(
