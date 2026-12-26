@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ocode-claude.workspace = true
+ocode-mcp.workspace = true
+futures-util.workspace = true
 ocode-core.workspace = true
 ocode-config.workspace = true
 ocode-llm.workspace = true

@@ -514,10 +514,10 @@ async fn eval_pr_cycle_waits_for_confirmation_then_opens() {
         {
             break;
         }
-        if let Some(status) = manager.status_of(&task_id) {
-            if matches!(status, TaskStatus::Failed | TaskStatus::Cancelled) {
-                panic!("task ended before pr.ready: {status:?}");
-            }
+        if let Some(status) = manager.status_of(&task_id)
+            && matches!(status, TaskStatus::Failed | TaskStatus::Cancelled)
+        {
+            panic!("task ended before pr.ready: {status:?}");
         }
         assert!(
             tokio::time::Instant::now() < deadline,

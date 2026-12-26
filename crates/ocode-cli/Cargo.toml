@@ -10,6 +10,7 @@ name = "ocode"
 path = "src/main.rs"
 
 [dependencies]
+ocode-server.workspace = true
 ocode-core.workspace = true
 ocode-config.workspace = true
 ocode-tools.workspace = true

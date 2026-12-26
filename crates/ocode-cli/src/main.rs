@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+// Linked ahead of `ocode ui`.
+use ocode_server as _;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
@@ -708,11 +710,11 @@ async fn chat(
             println!("(unknown command {input}; try /help)");
             continue;
         }
-        if let Some(repo) = repo.as_ref() {
-            if let Ok(Some(snapshot)) = repo.snapshot() {
-                undo_stack.push(snapshot);
-                redo_stack.clear();
-            }
+        if let Some(repo) = repo.as_ref()
+            && let Ok(Some(snapshot)) = repo.snapshot()
+        {
+            undo_stack.push(snapshot);
+            redo_stack.clear();
         }
         let stop = session.send(input).await?;
         approval_impl.clear_rejections();
@@ -783,10 +785,10 @@ fn resolve_session(
             "session id required".into(),
         ));
     }
-    if let Ok(index) = raw.parse::<usize>() {
-        if let Some(summary) = listing.get(index.saturating_sub(1)) {
-            return Ok(summary.id.clone());
-        }
+    if let Ok(index) = raw.parse::<usize>()
+        && let Some(summary) = listing.get(index.saturating_sub(1))
+    {
+        return Ok(summary.id.clone());
     }
     if store.load(raw).is_ok() {
         return Ok(raw.to_owned());

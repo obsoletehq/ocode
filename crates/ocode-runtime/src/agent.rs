@@ -1,23 +1,22 @@
 //! The agent loop: stream completion, run tools, compact the transcript, honor budget and cancellation.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use ocode_config::Config;
 use ocode_core::{
-    BudgetStatus, BudgetTracker, CompletionRequest, ContentBlock, Message, Result, Role,
-    StopReason, TaskId, ToolCall,
-};
-use ocode_llm::compaction::{
-    apply_compaction, estimate_tokens, should_compact, truncate_old_tool_results,
+    BudgetStatus, BudgetTracker, CompactionTrigger, CompletionRequest, ContentBlock, Message,
+    Result, Role, StopReason, TaskId, ToolCall, Usage,
 };
 use ocode_llm::{LlmClient, StreamEvent};
 use ocode_protocol::Event;
 use ocode_tools::{ToolContext, ToolRegistry};
 use tokio_util::sync::CancellationToken;
 
-use crate::EventSink;
+use crate::{EventSink, context};
 
-pub const KEEP_MIN_CHARS_FOR_TRUNCATION: usize = 2048;
+pub use context::{KEEP_MIN_CHARS_FOR_TRUNCATION, deterministic_checkpoint};
+pub use ocode_core::AgentStop;
 
 const MAX_MENU_NUDGES: u32 = 2;
 const MENU_NUDGE: &str = "Do not end your turn with a menu of options. The user already told you what they want. Decide yourself, act with tools, and finish the task.";
@@ -42,6 +41,15 @@ fn emit_step_break(sink: &Arc<dyn EventSink>, task_id: TaskId, emit_deltas: bool
         sink.emit(Event::AgentDelta {
             task_id,
             text: "\n\n".to_owned(),
+        });
+    }
+}
+
+fn emit_thinking_done(sink: &Arc<dyn EventSink>, task_id: &TaskId, since: &mut Option<Instant>) {
+    if let Some(since) = since.take() {
+        sink.emit(Event::ThinkingDone {
+            task_id: task_id.clone(),
+            duration_ms: u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
         });
     }
 }
@@ -80,54 +88,6 @@ pub fn looks_like_decision_menu(text: &str) -> bool {
     options >= 2
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn refusal_to_use_web_tools_is_detected() {
-        assert!(claims_it_cannot_look_things_up(
-            "I can't check the weather directly, I don't have a weather tool."
-        ));
-        assert!(claims_it_cannot_look_things_up(
-            "I cannot access the internet from here."
-        ));
-        assert!(!claims_it_cannot_look_things_up(
-            "Tomorrow is rain at +3C, fetched from wttr.in."
-        ));
-        assert!(!claims_it_cannot_look_things_up(
-            "I don't have write access to that directory."
-        ));
-    }
-
-    #[test]
-    fn asks_user_for_input_catches_menus_and_questions() {
-        assert!(asks_user_for_input("Which file should I edit?"));
-        assert!(asks_user_for_input("Pick one:\nA) red\nB) blue"));
-        assert!(!asks_user_for_input("Done. The file was written."));
-        assert!(!asks_user_for_input(""));
-    }
-
-    #[test]
-    fn menu_detection_catches_letter_options_and_questions() {
-        assert!(looks_like_decision_menu(
-            "One decision:\n\n**A.** squash\n**B.** keep\n\nWhich do you want?"
-        ));
-        assert!(looks_like_decision_menu("A) push\nB) don't\n"));
-        assert!(!looks_like_decision_menu("Done. The file was written."));
-        assert!(!looks_like_decision_menu("Only one option here."));
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AgentStop {
-    Completed,
-    MaxSteps,
-    PausedBudget,
-    Cancelled,
-    AwaitingInput,
-}
-
 /// True when the assistant's text asks the user to answer rather than finishing the work.
 pub fn asks_user_for_input(text: &str) -> bool {
     let trimmed = text.trim_end();
@@ -142,6 +102,8 @@ pub struct AgentOutcome {
     pub summary: String,
     pub messages: Vec<Message>,
     pub steps: u32,
+    /// Usage the provider reported for the last request.
+    pub last_usage: Option<Usage>,
 }
 
 pub struct AgentLoopParams<'a> {
@@ -187,6 +149,11 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
     let mut steps = 0u32;
     let mut nudges = 0u32;
     let mut last_text = String::new();
+    let mut last_usage = None;
+    let show_thinking = config
+        .roles
+        .get(&role)
+        .is_none_or(|role| role.show_thinking);
 
     loop {
         if cancel.is_cancelled() {
@@ -195,6 +162,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 summary: last_text,
                 messages,
                 steps,
+                last_usage,
             });
         }
         if let Ok(mut pending) = inbox.lock() {
@@ -208,6 +176,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 summary: last_text,
                 messages,
                 steps,
+                last_usage,
             });
         }
         if budget.status() == BudgetStatus::Exceeded {
@@ -220,10 +189,37 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 summary: last_text,
                 messages,
                 steps,
+                last_usage,
             });
         }
 
-        compact_if_needed(&mut messages, &system, context_window, config);
+        if let Some(tokens_before) =
+            context::needs_compaction(&messages, &system, context_window, &config.runtime)
+        {
+            sink.emit(Event::CompactionStarted {
+                task_id: task_id.clone(),
+                trigger: CompactionTrigger::Auto,
+                tokens_before,
+            });
+            let outcome = context::compact(
+                llm,
+                &role,
+                &messages,
+                &system,
+                None,
+                config.runtime.compaction_keep_recent_turns,
+            )
+            .await?;
+            messages = outcome.messages;
+            last_usage = None;
+            sink.emit(Event::CompactionCompleted {
+                task_id: task_id.clone(),
+                trigger: CompactionTrigger::Auto,
+                tokens_before: outcome.tokens_before,
+                tokens_after: outcome.tokens_after,
+                summary: outcome.summary,
+            });
+        }
 
         let request = CompletionRequest {
             model: String::new(),
@@ -232,19 +228,35 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
             tools: tool_specs.clone(),
             max_tokens: 0,
             temperature: None,
+            effort: None,
         };
 
         let task_for_sink = task_id.clone();
         let sink_for_stream = sink.clone();
-        let mut on_event = move |event: StreamEvent| {
+        let mut thinking_since: Option<Instant> = None;
+        let mut on_event = |event: StreamEvent| {
             if !emit_deltas {
                 return;
             }
-            if let StreamEvent::TextDelta(text) = event {
-                sink_for_stream.emit(Event::AgentDelta {
-                    task_id: task_for_sink.clone(),
-                    text,
-                });
+            match event {
+                StreamEvent::ThinkingDelta(text) if show_thinking => {
+                    thinking_since.get_or_insert_with(Instant::now);
+                    sink_for_stream.emit(Event::ThinkingDelta {
+                        task_id: task_for_sink.clone(),
+                        text,
+                    });
+                }
+                StreamEvent::TextDelta(text) => {
+                    emit_thinking_done(&sink_for_stream, &task_for_sink, &mut thinking_since);
+                    sink_for_stream.emit(Event::AgentDelta {
+                        task_id: task_for_sink.clone(),
+                        text,
+                    });
+                }
+                StreamEvent::ToolCallDelta { .. } | StreamEvent::Done(_) => {
+                    emit_thinking_done(&sink_for_stream, &task_for_sink, &mut thinking_since);
+                }
+                StreamEvent::ThinkingDelta(_) | StreamEvent::Usage(_) => {}
             }
         };
 
@@ -256,11 +268,14 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                     summary: last_text,
                     messages,
                     steps,
+                    last_usage,
                 });
             }
             result = llm.stream(&role, request, &mut on_event) => result?,
         };
+        emit_thinking_done(sink, &task_id, &mut thinking_since);
         steps += 1;
+        last_usage = Some(response.usage);
 
         let assistant_message = response.message.clone();
         let assistant_text = assistant_message.text();
@@ -304,6 +319,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 summary: last_text.clone(),
                 messages,
                 steps,
+                last_usage,
             });
         }
         messages.push(assistant_message);
@@ -338,6 +354,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                 summary,
                 messages,
                 steps,
+                last_usage,
             });
         }
 
@@ -349,6 +366,7 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
                     summary: last_text,
                     messages,
                     steps,
+                    last_usage,
                 });
             }
             sink.emit(Event::ToolCall {
@@ -381,66 +399,41 @@ pub async fn run_agent_loop(params: AgentLoopParams<'_>) -> Result<AgentOutcome>
     }
 }
 
-pub fn compact_if_needed(
-    messages: &mut Vec<Message>,
-    system: &str,
-    context_window: u32,
-    config: &Config,
-) {
-    let estimated = estimate_tokens(messages, Some(system));
-    if !should_compact(
-        estimated,
-        context_window,
-        config.runtime.compaction_trigger_ratio,
-    ) {
-        return;
-    }
-    let keep = config.runtime.compaction_keep_recent_turns;
-    let checkpoint = deterministic_checkpoint(messages, keep);
-    let compacted = apply_compaction(messages, keep, &checkpoint);
-    let trimmed = truncate_old_tool_results(&compacted, keep, KEEP_MIN_CHARS_FOR_TRUNCATION);
-    *messages = trimmed;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// A deterministic summary used when no extractor model is reachable: enough to keep the model oriented.
-pub fn deterministic_checkpoint(messages: &[Message], keep_recent_turns: usize) -> String {
-    let older_count = messages.len().saturating_sub(keep_recent_turns * 2);
-    let mut notes = Vec::new();
-    for message in messages.iter().take(older_count) {
-        match message.role {
-            Role::User => {
-                let text = message.text();
-                if !text.trim().is_empty() {
-                    notes.push(format!("user: {}", first_line(&text)));
-                }
-            }
-            Role::Assistant => {
-                let text = message.text();
-                if !text.trim().is_empty() {
-                    notes.push(format!("assistant: {}", first_line(&text)));
-                }
-            }
-            _ => {}
-        }
+    #[test]
+    fn refusal_to_use_web_tools_is_detected() {
+        assert!(claims_it_cannot_look_things_up(
+            "I can't check the weather directly, I don't have a weather tool."
+        ));
+        assert!(claims_it_cannot_look_things_up(
+            "I cannot access the internet from here."
+        ));
+        assert!(!claims_it_cannot_look_things_up(
+            "Tomorrow is rain at +3C, fetched from wttr.in."
+        ));
+        assert!(!claims_it_cannot_look_things_up(
+            "I don't have write access to that directory."
+        ));
     }
-    notes.truncate(8);
-    if notes.is_empty() {
-        "Earlier turns were compacted; continue from recent context.".to_owned()
-    } else {
-        format!(
-            "Compacted history checkpoint (earlier turns folded):\n{}",
-            notes.join("\n")
-        )
-    }
-}
 
-fn first_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    let max = 160;
-    if line.chars().count() > max {
-        let clipped: String = line.chars().take(max).collect();
-        format!("{clipped}...")
-    } else {
-        line.to_owned()
+    #[test]
+    fn asks_user_for_input_catches_menus_and_questions() {
+        assert!(asks_user_for_input("Which file should I edit?"));
+        assert!(asks_user_for_input("Pick one:\nA) red\nB) blue"));
+        assert!(!asks_user_for_input("Done. The file was written."));
+        assert!(!asks_user_for_input(""));
+    }
+
+    #[test]
+    fn menu_detection_catches_letter_options_and_questions() {
+        assert!(looks_like_decision_menu(
+            "One decision:\n\n**A.** squash\n**B.** keep\n\nWhich do you want?"
+        ));
+        assert!(looks_like_decision_menu("A) push\nB) don't\n"));
+        assert!(!looks_like_decision_menu("Done. The file was written."));
+        assert!(!looks_like_decision_menu("Only one option here."));
     }
 }

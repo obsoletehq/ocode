@@ -230,12 +230,12 @@ impl TaskManager {
     }
 
     pub fn cancel(&self, task_id: &TaskId) -> bool {
-        if let Ok(tasks) = self.tasks.lock() {
-            if let Some(task) = tasks.get(task_id) {
-                task.cancel.cancel();
-                self.approvals.cancel_pending();
-                return true;
-            }
+        if let Ok(tasks) = self.tasks.lock()
+            && let Some(task) = tasks.get(task_id)
+        {
+            task.cancel.cancel();
+            self.approvals.cancel_pending();
+            return true;
         }
         false
     }
@@ -258,15 +258,15 @@ impl TaskManager {
         extra_tokens: Option<u64>,
         extra_cost_usd: Option<f64>,
     ) -> bool {
-        if let Ok(tasks) = self.tasks.lock() {
-            if let Some(task) = tasks.get(task_id) {
-                if let Ok(mut extension) = task.budget_extension.lock() {
-                    extension.0 = extra_tokens.unwrap_or(0);
-                    extension.1 = extra_cost_usd.unwrap_or(0.0);
-                }
-                task.budget_resume.notify_waiters();
-                return true;
+        if let Ok(tasks) = self.tasks.lock()
+            && let Some(task) = tasks.get(task_id)
+        {
+            if let Ok(mut extension) = task.budget_extension.lock() {
+                extension.0 = extra_tokens.unwrap_or(0);
+                extension.1 = extra_cost_usd.unwrap_or(0.0);
             }
+            task.budget_resume.notify_waiters();
+            return true;
         }
         false
     }
@@ -405,6 +405,7 @@ impl TaskRunner {
             approval: self.approval.clone(),
             taste: self.taste.clone(),
             todos: self.todos.clone(),
+            output: None,
         }
     }
 
@@ -524,6 +525,9 @@ impl TaskRunner {
                         TaskStatus::Failed,
                         format!("reached max_steps_per_task ({max_steps})"),
                     ));
+                }
+                AgentStop::Failed => {
+                    return Err(OcodeError::Internal("agent turn failed".into()));
                 }
                 AgentStop::Cancelled => {
                     self.cancel_subagents();
@@ -771,10 +775,10 @@ impl TaskRunner {
         let mut branches = Vec::new();
         if let Ok(subagents) = self.subagents.lock() {
             for entry in subagents.values() {
-                if let Ok(branch) = entry.branch.lock() {
-                    if let Some(branch) = branch.as_ref() {
-                        branches.push(branch.clone());
-                    }
+                if let Ok(branch) = entry.branch.lock()
+                    && let Some(branch) = branch.as_ref()
+                {
+                    branches.push(branch.clone());
                 }
             }
         }
@@ -795,6 +799,7 @@ impl TaskRunner {
             tools: Vec::new(),
             max_tokens: 0,
             temperature: None,
+            effort: None,
         };
         let response = self.llm.complete("reviewer", request).await?;
         parse_verdict(&response.message.text())
@@ -826,24 +831,22 @@ impl TaskRunner {
         let mut workspace_root = self.project_root.clone();
         let mut branch: Option<String> = None;
         let mut repo: Option<GitRepo> = None;
-        if isolated_worktree {
-            if let Ok(git) = GitRepo::open(&self.project_root) {
-                let sub_branch = format!(
-                    "{}{}/{}",
-                    self.config.runtime.branch_prefix, self.task_id, id
-                );
-                let path = self
-                    .project_root
-                    .join(&self.config.runtime.worktree_dir)
-                    .join("agents")
-                    .join(id.as_str());
-                if git.worktree_add(&path, &sub_branch, None).is_ok() {
-                    workspace_root = path;
-                    branch = Some(sub_branch);
-                    repo = Some(git);
-                    if let Ok(mut slot) = branch_slot.lock() {
-                        *slot = branch.clone();
-                    }
+        if isolated_worktree && let Ok(git) = GitRepo::open(&self.project_root) {
+            let sub_branch = format!(
+                "{}{}/{}",
+                self.config.runtime.branch_prefix, self.task_id, id
+            );
+            let path = self
+                .project_root
+                .join(&self.config.runtime.worktree_dir)
+                .join("agents")
+                .join(id.as_str());
+            if git.worktree_add(&path, &sub_branch, None).is_ok() {
+                workspace_root = path;
+                branch = Some(sub_branch);
+                repo = Some(git);
+                if let Ok(mut slot) = branch_slot.lock() {
+                    *slot = branch.clone();
                 }
             }
         }
@@ -903,6 +906,7 @@ impl TaskRunner {
                     AgentStop::MaxSteps => "blocked",
                     AgentStop::PausedBudget => "blocked",
                     AgentStop::Cancelled => "cancelled",
+                    AgentStop::Failed => "blocked",
                 };
                 SubagentReport {
                     id: id.to_string(),
@@ -1331,10 +1335,10 @@ impl Tool for WaitSubagentsTool {
             if let Some(join) = join {
                 let _ = join.await;
             }
-            if let Ok(slot) = result.lock() {
-                if let Some(report) = slot.clone() {
-                    reports.push(report);
-                }
+            if let Ok(slot) = result.lock()
+                && let Some(report) = slot.clone()
+            {
+                reports.push(report);
             }
         }
         Ok(ToolResult::ok(
