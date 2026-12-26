@@ -3,9 +3,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ocode_config::Config;
+use ocode_config::{Config, Dialect};
 use ocode_core::{
-    BudgetLimits, BudgetStatus, BudgetTracker, CompletionRequest, Message, StopReason,
+    BudgetLimits, BudgetStatus, BudgetTracker, CompletionRequest, ContentBlock, Effort, Message,
+    Role, StopReason,
 };
 use ocode_llm::{LlmClient, StreamEvent};
 use serde_json::{Value, json};
@@ -432,7 +433,10 @@ async fn anthropic_stream_sends_cache_control_and_headers() {
         Some(StreamEvent::Done(StopReason::EndTurn))
     ));
     let snapshot = budget.snapshot();
-    assert_eq!(snapshot.input_tokens, 25);
+    assert_eq!(
+        snapshot.input_tokens,
+        25 + response.usage.cache_creation_tokens
+    );
     assert_eq!(snapshot.output_tokens, 12);
     assert_eq!(client.budget_status(), Some(BudgetStatus::Ok));
     let requests = server.requests();
@@ -468,7 +472,11 @@ async fn anthropic_stream_sends_cache_control_and_headers() {
     );
     assert_eq!(
         body["messages"],
-        json!([{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
+        json!([{"role": "user", "content": [{
+            "type": "text",
+            "text": "hi",
+            "cache_control": {"type": "ephemeral"},
+        }]}])
     );
 }
 
@@ -567,4 +575,430 @@ async fn missing_role_and_missing_api_key_are_config_errors() {
         "{error}"
     );
     assert!(server.requests().is_empty());
+}
+
+/// Answers each connection with raw byte fragments, then holds it open or closes it.
+async fn fragment_server(
+    fragments: Vec<Vec<u8>>,
+    hang: bool,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let fragments = fragments.clone();
+            tokio::spawn(async move {
+                let _ = read_request(&mut socket).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                for fragment in fragments {
+                    let _ = socket.write_all(&fragment).await;
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                if hang {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+        }
+    });
+    (format!("http://{addr}"), task)
+}
+
+fn client_for(config: Config) -> LlmClient {
+    LlmClient::new(Arc::new(config))
+        .unwrap()
+        .with_retry_base_delay(Duration::ZERO)
+}
+
+fn text_chunk(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({"choices": [{"delta": {"content": text}}]})
+    )
+}
+
+const FINISH: &str =
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+fn ok_json(text: &str) -> MockResponse {
+    MockResponse::json(
+        json!({"choices": [{"message": {"content": text}, "finish_reason": "stop"}]}).to_string(),
+    )
+}
+
+async fn stream_worker(
+    client: &LlmClient,
+    request: CompletionRequest,
+) -> (
+    ocode_core::Result<ocode_core::CompletionResponse>,
+    Vec<StreamEvent>,
+) {
+    let mut events = Vec::new();
+    let result = client
+        .stream("worker", request, &mut |event| events.push(event))
+        .await;
+    (result, events)
+}
+
+fn with_effort(effort: Effort) -> CompletionRequest {
+    CompletionRequest {
+        effort: Some(effort),
+        model: String::new(),
+        ..request()
+    }
+}
+
+#[tokio::test]
+async fn utf8_and_events_split_across_reads_stream_intact() {
+    set_api_key("OCODE_TEST_KEY_SPLIT", "sk");
+    let payload = format!(
+        "{}{FINISH}",
+        text_chunk("\u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}")
+    );
+    let fragments = payload.into_bytes().chunks(3).map(<[u8]>::to_vec).collect();
+    let (url, task) = fragment_server(fragments, false).await;
+    let client = client_for(openai_config(&url, "OCODE_TEST_KEY_SPLIT"));
+    let (result, _) = stream_worker(&client, request()).await;
+    assert_eq!(
+        result.unwrap().message.text(),
+        "\u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn silent_stream_hits_the_idle_timeout() {
+    set_api_key("OCODE_TEST_KEY_IDLE", "sk");
+    let (url, task) = fragment_server(vec![text_chunk("partial").into_bytes()], true).await;
+    let client = client_for(openai_config(&url, "OCODE_TEST_KEY_IDLE"))
+        .with_timeouts(Duration::from_millis(200), Duration::from_secs(5));
+    let (result, events) = stream_worker(&client, request()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("stream went silent for 200 ms"), "{error}");
+    assert_eq!(events.len(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn truncated_stream_is_retried_only_before_output() {
+    set_api_key("OCODE_TEST_KEY_TRUNC", "sk");
+    let server = MockServer::start(vec![
+        MockResponse::sse(": keepalive\n\n"),
+        MockResponse::sse(format!("{}{FINISH}", text_chunk("whole"))),
+        MockResponse::sse(text_chunk("cut")),
+    ])
+    .await;
+    let client = client_for(openai_config(&server.base_url(), "OCODE_TEST_KEY_TRUNC"));
+    let (result, _) = stream_worker(&client, request()).await;
+    assert_eq!(result.unwrap().message.text(), "whole");
+    let (result, _) = stream_worker(&client, request()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("before the response was complete"),
+        "{error}"
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn overloaded_stream_error_is_retried() {
+    set_api_key("OCODE_TEST_KEY_OVERLOAD", "sk");
+    let overloaded = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
+    let server = MockServer::start(vec![
+        MockResponse::sse(overloaded),
+        MockResponse::status(529, "Overloaded", r#"{"error":{"message":"Overloaded"}}"#),
+        MockResponse::sse(ANTHROPIC_TEXT),
+    ])
+    .await;
+    let client = client_for(anthropic_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_OVERLOAD",
+    ));
+    let (result, _) = stream_worker(&client, request()).await;
+    assert_eq!(result.unwrap().message.text(), "Hello, world");
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn errors_never_repeat_the_key() {
+    set_api_key("OCODE_TEST_KEY_LEAK", "sk-very-secret");
+    let echo = r#"{"error":{"message":"Incorrect API key provided: sk-very-secret"}}"#;
+    let server = MockServer::start(vec![
+        MockResponse::status(401, "Unauthorized", echo),
+        MockResponse::sse(format!("data: {echo}\n\n")),
+        MockResponse::status(403, "Forbidden", echo),
+    ])
+    .await;
+    let client = client_for(openai_config(&server.base_url(), "OCODE_TEST_KEY_LEAK"));
+    let complete = client.complete("worker", request()).await.unwrap_err();
+    let (stream, _) = stream_worker(&client, request()).await;
+    let models = client.list_models("main").await.unwrap_err();
+    for error in [complete, stream.unwrap_err(), models] {
+        let error = error.to_string();
+        assert!(!error.contains("sk-very-secret"), "{error}");
+        assert!(error.contains("[redacted]"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    set_api_key("OCODE_TEST_KEY_REDIRECT", "sk");
+    let target = MockServer::start(vec![ok_json("leaked")]).await;
+    let server = MockServer::start(vec![
+        MockResponse::status(307, "Temporary Redirect", "")
+            .header("Location", &format!("{}/messages", target.base_url())),
+    ])
+    .await;
+    let client = client_for(anthropic_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_REDIRECT",
+    ));
+    let error = client.complete("worker", request()).await.unwrap_err();
+    assert!(error.to_string().contains("307"), "{error}");
+    assert!(target.requests().is_empty());
+}
+
+#[tokio::test]
+async fn refused_effort_is_dropped_once_and_remembered() {
+    set_api_key("OCODE_TEST_KEY_REFUSE", "sk");
+    let refusal = r#"{"error":{"message":"Unrecognized request argument: reasoning_effort"}}"#;
+    let server = MockServer::start(vec![
+        MockResponse::status(400, "Bad Request", refusal),
+        ok_json("one"),
+        ok_json("two"),
+        ok_json("three"),
+    ])
+    .await;
+    let client = client_for(openai_config(&server.base_url(), "OCODE_TEST_KEY_REFUSE"));
+    for effort in [Effort::High, Effort::High, Effort::Low] {
+        client
+            .complete("worker", with_effort(effort))
+            .await
+            .unwrap();
+    }
+    let sent: Vec<Value> = server
+        .requests()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            body["reasoning_effort"].clone()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [json!("high"), Value::Null, Value::Null, json!("low")]
+    );
+}
+
+#[tokio::test]
+async fn unrelated_400_keeps_reasoning_fields_and_fails() {
+    set_api_key("OCODE_TEST_KEY_UNRELATED", "sk");
+    let server = MockServer::start(vec![MockResponse::status(
+        400,
+        "Bad Request",
+        r#"{"error":{"message":"unknown model"}}"#,
+    )])
+    .await;
+    let client = client_for(openai_config(
+        &server.base_url(),
+        "OCODE_TEST_KEY_UNRELATED",
+    ));
+    let error = client
+        .complete("worker", with_effort(Effort::High))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown model"), "{error}");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn thinking_request_and_redacted_blocks_survive_a_tool_turn() {
+    set_api_key("OCODE_TEST_KEY_THINK", "sk");
+    let first = [
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-1"}}),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "redacted_thinking", "data": "blob"}}),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "read"}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    let server = MockServer::start(vec![
+        MockResponse::sse(first),
+        MockResponse::sse(ANTHROPIC_TEXT),
+    ])
+    .await;
+    let client = client_for(anthropic_config(&server.base_url(), "OCODE_TEST_KEY_THINK"));
+    let mut request = with_effort(Effort::High);
+    request.model = "claude-opus-5-6".into();
+    let (result, _) = stream_worker(&client, request.clone()).await;
+    request.messages.push(result.unwrap().message);
+    request.messages.push(Message::new(
+        Role::Tool,
+        vec![ContentBlock::tool_result("t1", "ok", false)],
+    ));
+    stream_worker(&client, request).await.0.unwrap();
+
+    let body: Value = serde_json::from_str(&server.requests()[1].body).unwrap();
+    assert_eq!(
+        body["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert_eq!(body["output_config"], json!({"effort": "high"}));
+    assert!(body.get("temperature").is_none());
+    assert_eq!(body["max_tokens"], 256 + 16_384);
+    assert_eq!(
+        body["messages"][1]["content"][0],
+        json!({"type": "thinking", "thinking": "", "signature": "sig-1"})
+    );
+    assert_eq!(
+        body["messages"][1]["content"][1],
+        json!({"type": "redacted_thinking", "data": "blob"})
+    );
+}
+
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_is_left_out_on_retry() {
+    set_api_key("OCODE_TEST_KEY_BOUND", "sk");
+    let server = MockServer::start(vec![
+        MockResponse::status(
+            400,
+            "Bad Request",
+            r#"{"error":{"message":"messages.1.content.0: thinking block is bound to a different conversation"}}"#,
+        ),
+        MockResponse::sse(ANTHROPIC_TEXT),
+    ])
+    .await;
+    let client = client_for(anthropic_config(&server.base_url(), "OCODE_TEST_KEY_BOUND"));
+    let mut request = with_effort(Effort::Low);
+    request.model = "claude-opus-5-6".into();
+    request.messages.push(Message::new(
+        Role::Assistant,
+        vec![
+            ContentBlock::Thinking {
+                text: "old".into(),
+                signature: Some("sig".into()),
+            },
+            ContentBlock::text("answer"),
+        ],
+    ));
+    request.messages.push(Message::user("again"));
+    stream_worker(&client, request).await.0.unwrap();
+    let requests = server.requests();
+    assert!(requests[0].body.contains("\"signature\""));
+    assert!(!requests[1].body.contains("\"signature\""));
+    assert!(requests[1].body.contains("\"output_config\""));
+}
+
+#[tokio::test]
+async fn empty_key_env_sends_no_authorization() {
+    let server = MockServer::start(vec![ok_json("local")]).await;
+    let mut config = openai_config(&server.base_url(), "OCODE_TEST_KEY_UNUSED");
+    config.providers.get_mut("main").unwrap().api_key_env = String::new();
+    client_for(config)
+        .complete("worker", request())
+        .await
+        .unwrap();
+    assert!(!server.requests()[0].headers.contains_key("authorization"));
+}
+
+#[tokio::test]
+async fn claude_cli_provider_is_a_clear_error() {
+    let mut config = openai_config("http://127.0.0.1:9", "OCODE_TEST_KEY_UNUSED");
+    config.providers.get_mut("main").unwrap().dialect = Dialect::ClaudeCli;
+    let client = client_for(config);
+    let complete = client.complete("worker", request()).await.unwrap_err();
+    let (stream, _) = stream_worker(&client, request()).await;
+    let models = client.list_models("main").await.unwrap_err();
+    for error in [complete, stream.unwrap_err(), models] {
+        assert!(error.to_string().contains("claude CLI"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn lists_openai_style_models() {
+    set_api_key("OCODE_TEST_KEY_MODELS", "sk-models");
+    let server = MockServer::start(vec![MockResponse::json(
+        json!({"object": "list", "data": [
+            {"id": "a/model", "name": "A Model", "context_length": 131_072},
+            {"id": "models/gemini-x"},
+            {"id": "g", "context_window": 8192}
+        ]})
+        .to_string(),
+    )])
+    .await;
+    let client = client_for(openai_config(
+        &format!("{}/v1/", server.base_url()),
+        "OCODE_TEST_KEY_MODELS",
+    ));
+    let models = client.list_models("main").await.unwrap();
+    let got: Vec<_> = models
+        .iter()
+        .map(|model| {
+            (
+                model.id.as_str(),
+                model.display_name.as_str(),
+                model.context_window,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a/model", "A Model", Some(131_072)),
+            ("gemini-x", "gemini-x", None),
+            ("g", "g", Some(8192)),
+        ]
+    );
+    let request = &server.requests()[0];
+    assert_eq!(
+        (request.method.as_str(), request.path.as_str()),
+        ("GET", "/v1/models")
+    );
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer sk-models")
+    );
+}
+
+#[tokio::test]
+async fn lists_anthropic_models_across_pages() {
+    set_api_key("OCODE_TEST_KEY_PAGES", "sk-pages");
+    let page = |id: &str, more: bool| {
+        MockResponse::json(
+            json!({
+                "data": [{"id": id, "display_name": "Claude", "max_input_tokens": 1_000_000}],
+                "has_more": more,
+                "last_id": id,
+            })
+            .to_string(),
+        )
+    };
+    let server = MockServer::start(vec![page("first", true), page("second", false)]).await;
+    let client = client_for(anthropic_config(&server.base_url(), "OCODE_TEST_KEY_PAGES"));
+    let models = client.list_models("main").await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[1].context_window, Some(1_000_000));
+    let requests = server.requests();
+    assert_eq!(requests[0].path, "/models?limit=1000");
+    assert_eq!(requests[1].path, "/models?limit=1000&after_id=first");
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some("sk-pages")
+    );
+}
+
+#[tokio::test]
+async fn unreadable_model_list_is_a_clear_error() {
+    set_api_key("OCODE_TEST_KEY_HTML", "sk");
+    let server = MockServer::start(vec![MockResponse::json("<html>")]).await;
+    let client = client_for(openai_config(&server.base_url(), "OCODE_TEST_KEY_HTML"));
+    let error = client.list_models("main").await.unwrap_err().to_string();
+    assert!(
+        error.contains("cannot list models of provider \"main\""),
+        "{error}"
+    );
 }
