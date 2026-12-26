@@ -862,6 +862,22 @@ async fn bad_host_origin_token_and_input_are_refused() {
         (status, code(&body).as_str()),
         (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
     );
+    // Far above what the server reads: refused from the headers, without waiting for the body.
+    let authority = app.address.trim_start_matches("http://");
+    let mut socket = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let head = format!(
+        "POST /api/sessions HTTP/1.1\r\nHost: {authority}\r\nCookie: {}\r\n\
+         Content-Type: application/json\r\nContent-Length: 1000000000\r\n\r\n",
+        app.cookie
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let mut answer = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut answer))
+        .await
+        .expect("answered before the body arrived")
+        .unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 413");
+
     let (status, body) = app.call(Method::GET, "/api/nothing", None).await;
     assert_eq!(
         (status, code(&body).as_str()),
