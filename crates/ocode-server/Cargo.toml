@@ -16,6 +16,7 @@ ocode-claude.workspace = true
 ocode-config.workspace = true
 ocode-core.workspace = true
 ocode-git.workspace = true
+ocode-llm.workspace = true
 ocode-protocol.workspace = true
 ocode-runtime.workspace = true
 ocode-tools.workspace = true

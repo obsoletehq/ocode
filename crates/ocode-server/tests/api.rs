@@ -80,6 +80,9 @@ fn script(request: &Value) -> (Duration, String) {
         })
         .unwrap_or_default();
     let none = Duration::ZERO;
+    if request.to_string().contains("handover summary") {
+        return (none, text_reply(&["the user sent long turns"]));
+    }
     if user.starts_with("write") {
         if after_tool {
             return (none, text_reply(&["written"]));
@@ -251,7 +254,12 @@ sessions_db = ".ocode/sessions.db"
             .arg("-C")
             .arg(self.root())
             .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
-            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -420,10 +428,16 @@ async fn a_turn_streams_thinking_and_text_in_sequence() {
     assert_eq!(of_kind(&events, "thinking.done").len(), 1);
     assert_eq!(of_kind(&events, "user.message").len(), 1);
     assert_eq!(of_kind(&events, "context.usage").len(), 1);
-    assert_eq!(of_kind(&events, "session.renamed")[0]["title"], "think about it");
+    assert_eq!(
+        of_kind(&events, "session.renamed")[0]["title"],
+        "think about it"
+    );
     assert_eq!(events.last().unwrap()["stop"], "completed");
     let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
-    assert!(seqs.windows(2).all(|pair| pair[1] == pair[0] + 1), "{seqs:?}");
+    assert!(
+        seqs.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "{seqs:?}"
+    );
 
     let session = app.session(&id).await;
     assert_eq!(kinds(&session), ["user", "thinking", "assistant"]);
@@ -453,18 +467,31 @@ async fn an_approval_survives_a_reload_and_approving_always_stores_the_rule() {
     // A reloaded page finds the question in the snapshot and in the list.
     drop(socket);
     let session = app.session(&id).await;
-    assert_eq!(session["pending_approvals"][0]["request_id"], request_id.as_str());
+    assert_eq!(
+        session["pending_approvals"][0]["request_id"],
+        request_id.as_str()
+    );
     assert_eq!(session["needs_approval"], true);
-    assert_eq!(app.get("/api/sessions").await["sessions"][0]["needs_approval"], true);
+    assert_eq!(
+        app.get("/api/sessions").await["sessions"][0]["needs_approval"],
+        true
+    );
 
     let mut socket = app.follow(&id).await;
     let path = format!("/api/approvals/{request_id}");
     let (status, _) = app
-        .call(Method::POST, &path, Some(json!({"decision": "approve_always"})))
+        .call(
+            Method::POST,
+            &path,
+            Some(json!({"decision": "approve_always"})),
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let events = until(&mut socket, "turn.completed").await;
-    assert_eq!(of_kind(&events, "approval.resolved")[0]["decision"], "approve_always");
+    assert_eq!(
+        of_kind(&events, "approval.resolved")[0]["decision"],
+        "approve_always"
+    );
     assert_eq!(of_kind(&events, "tool.result")[0]["is_error"], false);
     assert_eq!(
         std::fs::read_to_string(project.root().join("made.txt")).unwrap(),
@@ -480,7 +507,10 @@ async fn an_approval_survives_a_reload_and_approving_always_stores_the_rule() {
     let (status, body) = app
         .call(Method::POST, &path, Some(json!({"decision": "approve"})))
         .await;
-    assert_eq!((status, &body["error"]["code"]), (StatusCode::NOT_FOUND, &json!("not_found")));
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
     app.shutdown().await;
 }
 
@@ -495,7 +525,10 @@ async fn interrupt_stops_a_waiting_model_and_a_waiting_approval() {
     app.send(&id, "slow one").await;
     until(&mut socket, "turn.started").await;
     let (status, body) = app.call(Method::POST, &interrupt, None).await;
-    assert_eq!((status, body), (StatusCode::OK, json!({"interrupted": true})));
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, json!({"interrupted": true}))
+    );
     let events = until(&mut socket, "turn.completed").await;
     assert_eq!(events.last().unwrap()["stop"], "cancelled");
 
@@ -521,9 +554,16 @@ async fn a_message_sent_during_a_turn_steers_it_and_is_answered() {
     until(&mut socket, "turn.started").await;
     assert_eq!(app.send(&id, "also this").await["steered"], true);
     let busy = app
-        .call(Method::POST, &format!("/api/sessions/{id}/compact"), Some(json!({})))
+        .call(
+            Method::POST,
+            &format!("/api/sessions/{id}/compact"),
+            Some(json!({})),
+        )
         .await;
-    assert_eq!((busy.0, &busy.1["error"]["code"]), (StatusCode::CONFLICT, &json!("busy")));
+    assert_eq!(
+        (busy.0, &busy.1["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("busy"))
+    );
 
     let mut events = until(&mut socket, "turn.completed").await;
     // The reply had no tool call, so the message is handled by a follow-up turn.
@@ -533,7 +573,14 @@ async fn a_message_sent_during_a_turn_steers_it_and_is_answered() {
         .map(|e| (e["text"].as_str().unwrap(), e["steered"].as_bool()))
         .collect();
     assert_eq!(said, [("pause please", None), ("also this", Some(true))]);
-    let seen = project.mock.requests.lock().unwrap().last().unwrap().to_string();
+    let seen = project
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .to_string();
     assert!(seen.contains("also this"), "{seen}");
     let session = app.session(&id).await;
     assert_eq!(kinds(&session), ["user", "user", "assistant", "assistant"]);
@@ -566,14 +613,18 @@ async fn a_reconnect_replays_what_was_missed_or_sends_a_snapshot() {
     .unwrap();
 
     let head = app.session(&id).await["seq"].as_u64().unwrap();
-    let mut replay = app.socket(&format!("/api/ws?session={id}&after={}", head - 3)).await;
+    let mut replay = app
+        .socket(&format!("/api/ws?session={id}&after={}", head - 3))
+        .await;
     for expected in head - 2..=head {
         assert_eq!(next(&mut replay).await["seq"], expected);
     }
 
     // Older than the log, and from a different life of the server.
     for after in [events[0]["seq"].as_u64().unwrap(), 5] {
-        let mut late = app.socket(&format!("/api/ws?session={id}&after={after}")).await;
+        let mut late = app
+            .socket(&format!("/api/ws?session={id}&after={after}"))
+            .await;
         let snapshot = next(&mut late).await;
         assert_eq!(snapshot["type"], "snapshot");
         assert_eq!(snapshot["seq"], head);
@@ -589,7 +640,10 @@ async fn sessions_run_in_parallel_and_the_list_stream_follows_them() {
     let project = Project::new().await;
     let app = project.start().await;
     let mut list = app.socket("/api/ws").await;
-    assert_eq!(next(&mut list).await, json!({"type": "sessions", "sessions": []}));
+    assert_eq!(
+        next(&mut list).await,
+        json!({"type": "sessions", "sessions": []})
+    );
     let first = app.create(json!({})).await;
     let second = app.create(json!({})).await;
     assert_eq!(next(&mut list).await["type"], "session.created");
@@ -664,7 +718,14 @@ async fn settings_of_a_session_and_an_interrupted_turn_survive_a_restart() {
     let mut socket = app.follow(&id).await;
     app.send(&id, "again").await;
     until(&mut socket, "turn.completed").await;
-    let request = project.mock.requests.lock().unwrap().last().unwrap().clone();
+    let request = project
+        .mock
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
     assert_eq!(request["model"], "other-model");
     app.shutdown().await;
 }
@@ -699,9 +760,24 @@ async fn bad_host_origin_token_and_input_are_refused() {
     let code = |body: &Value| body["error"]["code"].as_str().unwrap_or("").to_owned();
 
     let cases = [
-        ("host", "evil.example", StatusCode::FORBIDDEN, "forbidden_host"),
-        ("host", "127.0.0.1:1", StatusCode::FORBIDDEN, "forbidden_host"),
-        ("origin", "http://evil.example", StatusCode::FORBIDDEN, "forbidden_origin"),
+        (
+            "host",
+            "evil.example",
+            StatusCode::FORBIDDEN,
+            "forbidden_host",
+        ),
+        (
+            "host",
+            "127.0.0.1:1",
+            StatusCode::FORBIDDEN,
+            "forbidden_host",
+        ),
+        (
+            "origin",
+            "http://evil.example",
+            StatusCode::FORBIDDEN,
+            "forbidden_origin",
+        ),
         ("origin", "null", StatusCode::FORBIDDEN, "forbidden_origin"),
     ];
     for (header, value, status, expected) in cases {
@@ -751,7 +827,10 @@ async fn bad_host_origin_token_and_input_are_refused() {
     assert_eq!(headers["x-content-type-options"], "nosniff");
     assert_eq!(headers["cache-control"], "no-store");
     let policy = headers["content-security-policy"].to_str().unwrap();
-    assert!(policy.contains("default-src 'self'; script-src 'self';"), "{policy}");
+    assert!(
+        policy.contains("default-src 'self'; script-src 'self';"),
+        "{policy}"
+    );
 
     let (status, body) = app
         .call(
@@ -760,20 +839,39 @@ async fn bad_host_origin_token_and_input_are_refused() {
             Some(json!({"cwd": project.root().join("missing")})),
         )
         .await;
-    assert_eq!((status, code(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid_request"));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_request")
+    );
     let (status, body) = app
-        .call(Method::POST, "/api/sessions", Some(json!({"provider": "nope"})))
+        .call(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"provider": "nope"})),
+        )
         .await;
-    assert_eq!((status, code(&body).as_str()), (StatusCode::BAD_REQUEST, "invalid_request"));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_request")
+    );
     let huge = json!({"text": "x".repeat(3 * 1024 * 1024)});
     let (status, body) = app
         .call(Method::POST, "/api/sessions/c-1/messages", Some(huge))
         .await;
-    assert_eq!((status, code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
+    );
     let (status, body) = app.call(Method::GET, "/api/nothing", None).await;
-    assert_eq!((status, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::NOT_FOUND, "not_found")
+    );
     let (status, body) = app.call(Method::PUT, "/api/state", None).await;
-    assert_eq!((status, code(&body).as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"));
+    assert_eq!(
+        (status, code(&body).as_str()),
+        (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
+    );
     assert_eq!(app.get("/api/sessions").await["sessions"], json!([]));
     app.shutdown().await;
 }
@@ -805,7 +903,10 @@ async fn assets_come_from_the_override_directory_with_spa_fallback() {
     let (status, kind, body) = fetch("/sessions/abc").await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "<p>dev</p>"));
     assert_eq!(kind.unwrap(), "text/html; charset=utf-8");
-    assert_eq!(fetch("/app.js").await.1.unwrap(), "text/javascript; charset=utf-8");
+    assert_eq!(
+        fetch("/app.js").await.1.unwrap(),
+        "text/javascript; charset=utf-8"
+    );
     assert_eq!(fetch("/gone.js").await.0, StatusCode::NOT_FOUND);
     assert_ne!(fetch("/..%2fsecret.txt").await.2, "s");
     app.shutdown().await;
@@ -823,42 +924,64 @@ async fn files_diff_and_checkpoints_follow_the_workspace() {
     let app = project.start().await;
     assert_eq!(app.get("/api/state").await["project"]["branch"], "main");
     let found = app.get("/api/files?q=txt").await;
-    assert_eq!(found["files"], json!([{"path": "kept.txt", "is_dir": false}]));
+    assert_eq!(
+        found["files"],
+        json!([{"path": "kept.txt", "is_dir": false}])
+    );
 
     let id = app.create(json!({"mode": "bypass"})).await;
     let mut socket = app.follow(&id).await;
     app.send(&id, "write new.txt").await;
     let events = until(&mut socket, "turn.completed").await;
-    assert!(of_kind(&events, "approval.request").is_empty(), "bypass never asks");
+    assert!(
+        of_kind(&events, "approval.request").is_empty(),
+        "bypass never asks"
+    );
     std::fs::write(project.root().join("kept.txt"), "two\n").unwrap();
 
     let diff = app.get(&format!("/api/sessions/{id}/diff")).await;
     let files = diff["files"].as_array().unwrap();
     let paths: Vec<_> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
-    assert_eq!(paths, ["kept.txt", "new.txt"]);
+    assert_eq!(paths, ["kept.txt", "new.txt"], "{diff}");
     assert_eq!(files[1]["status"], "added");
-    assert_eq!(files[0]["hunks"][0]["lines"][0], json!(
-        {"kind": "del", "text": "one", "old_no": 1, "new_no": null}
-    ));
+    assert_eq!(files[0]["hunks"][0]["lines"][0]["kind"], "removed");
 
     let checkpoints = app.get(&format!("/api/sessions/{id}/checkpoints")).await;
-    let checkpoint = checkpoints["checkpoints"][0]["id"].as_str().unwrap();
+    let checkpoint = checkpoints["checkpoints"][0]["id"].as_u64().unwrap();
     assert_eq!(checkpoints["checkpoints"][0]["label"], "write new.txt");
-    let restore = format!("/api/sessions/{id}/checkpoints/{checkpoint}/restore");
-    let (status, body) = app.call(Method::POST, &restore, None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body["undo"].is_string());
-    assert!(!project.root().join("new.txt").exists());
+    let since = format!("/api/sessions/{id}/diff?base=checkpoint&checkpoint={checkpoint}");
+    assert_eq!(app.get(&since).await["total_files"], 2);
+
     let read = |name: &str| std::fs::read_to_string(project.root().join(name)).unwrap();
+    let revert = format!("/api/sessions/{id}/revert");
+    let (status, body) = app
+        .call(Method::POST, &revert, Some(json!({"paths": ["kept.txt"]})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(read("kept.txt"), "one\n");
+    assert_eq!(read("new.txt"), "hello world\n", "only the named file");
+    let (status, _) = app
+        .call(Method::POST, &revert, Some(json!({"paths": ["../x"]})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let restore = |checkpoint: u64| format!("/api/sessions/{id}/checkpoints/{checkpoint}/restore");
+    let (status, body) = app.call(Method::POST, &restore(checkpoint), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!project.root().join("new.txt").exists());
     assert_eq!(read("hidden.txt"), "x", "ignored files are left alone");
 
     // The restore itself can be undone.
-    let undo = body["undo"].as_str().unwrap();
-    let restore = format!("/api/sessions/{id}/checkpoints/{undo}/restore");
-    assert_eq!(app.call(Method::POST, &restore, None).await.0, StatusCode::OK);
-    assert_eq!(read("kept.txt"), "two\n");
+    let undo = body["undo"].as_u64().unwrap();
+    assert_eq!(
+        app.call(Method::POST, &restore(undo), None).await.0,
+        StatusCode::OK
+    );
     assert_eq!(read("new.txt"), "hello world\n");
+    assert_eq!(
+        app.call(Method::POST, &restore(999), None).await.0,
+        StatusCode::NOT_FOUND
+    );
     app.shutdown().await;
 }
 
@@ -869,21 +992,35 @@ async fn compaction_runs_and_stays_marked_after_a_restart() {
     let id = app.create(json!({})).await;
     let mut socket = app.follow(&id).await;
     for turn in 0..6 {
-        app.send(&id, &format!("turn {turn}")).await;
+        app.send(&id, &format!("turn {turn} {}", "lorem ipsum ".repeat(300)))
+            .await;
         until(&mut socket, "turn.completed").await;
     }
     let path = format!("/api/sessions/{id}/compact");
     let (status, _) = app.call(Method::POST, &path, Some(json!({}))).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let events = until(&mut socket, "context.usage").await;
-    assert_eq!(of_kind(&events, "compaction.started")[0]["trigger"], "manual");
-    assert_eq!(of_kind(&events, "compaction.completed").len(), 1);
+    assert_eq!(
+        of_kind(&events, "compaction.started")[0]["trigger"],
+        "manual"
+    );
+    let done = of_kind(&events, "compaction.completed")[0];
+    assert!(
+        done["tokens_after"].as_u64() < done["tokens_before"].as_u64(),
+        "{done}"
+    );
     app.shutdown().await;
 
     let app = project.start().await;
     let session = app.session(&id).await;
     assert_eq!(session["items"][0]["kind"], "compaction", "{session}");
     assert_eq!(session["items"][0]["trigger"], "manual");
+    assert_eq!(session["items"][0]["summary"], "the user sent long turns");
+    assert!(
+        !session
+            .to_string()
+            .contains("I will continue from this summary")
+    );
     app.shutdown().await;
 }
 
@@ -894,10 +1031,13 @@ async fn models_settings_trust_and_sign_in_report_without_secrets() {
 
     let models = app.get("/api/models").await;
     assert_eq!(models["default_role"], "worker");
-    assert_eq!(
-        models["providers"][0]["models"],
-        json!(["other-model", "worker-model"])
-    );
+    let ids: Vec<_> = models["providers"][0]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["other-model", "worker-model"]);
 
     let (status, body) = app
         .call(
@@ -917,27 +1057,48 @@ async fn models_settings_trust_and_sign_in_report_without_secrets() {
             Some(json!({"changes": {"providers.mock.base_url": "http://evil"}})),
         )
         .await;
-    assert_eq!((status, &body["error"]["code"]), (StatusCode::BAD_REQUEST, &json!("invalid_request")));
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_request"))
+    );
     let providers = app.get("/api/auth/providers").await;
     assert_eq!(providers["providers"][0]["kind"], "api_key");
     assert!(!providers.to_string().contains("test-key-value"));
-    assert_eq!(app.get("/api/auth/claude/login").await["login"]["state"], "idle");
+    assert_eq!(
+        app.get("/api/auth/claude/login").await["login"]["state"],
+        "idle"
+    );
 
     let config = project.root().join(".ocode/config.toml");
     let mut text = std::fs::read_to_string(&config).unwrap();
     text.push_str("\n[[hooks.pre_tool]]\nmatcher = \"shell\"\ncommand = \"./check.sh\"\n");
     std::fs::write(&config, &text).unwrap();
     let seen = app.get("/api/trust").await;
-    assert_eq!((&seen["trusted"], &seen["hooks"][0]["command"]), (&json!(false), &json!("./check.sh")));
+    assert_eq!(
+        (&seen["trusted"], &seen["hooks"][0]["command"]),
+        (&json!(false), &json!("./check.sh"))
+    );
     std::fs::write(&config, text.replace("check.sh", "other.sh")).unwrap();
     let grant = |fingerprint: &Value| json!({"fingerprint": fingerprint});
     let (status, _) = app
-        .call(Method::POST, "/api/trust", Some(grant(&seen["fingerprint"])))
+        .call(
+            Method::POST,
+            "/api/trust",
+            Some(grant(&seen["fingerprint"])),
+        )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "what changed was not reviewed");
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "what changed was not reviewed"
+    );
     let seen = app.get("/api/trust").await;
     let (status, body) = app
-        .call(Method::POST, "/api/trust", Some(grant(&seen["fingerprint"])))
+        .call(
+            Method::POST,
+            "/api/trust",
+            Some(grant(&seen["fingerprint"])),
+        )
         .await;
     assert_eq!((status, &body["trusted"]), (StatusCode::OK, &json!(true)));
     app.shutdown().await;

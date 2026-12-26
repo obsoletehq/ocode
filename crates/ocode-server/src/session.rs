@@ -14,10 +14,9 @@ use ocode_core::{
     AgentStop, ApprovalDecision, ContentBlock, ContextUsage, Effort, Message, PolicyMode, Role,
     TaskId,
 };
+use ocode_git::GitRepo;
 use ocode_protocol::Event;
-use ocode_runtime::{
-    ApprovalRouter, ChatHandle, ChatSession, EventSink, ProtocolApprovalBroker,
-};
+use ocode_runtime::{ApprovalRouter, ChatHandle, ChatSession, EventSink, ProtocolApprovalBroker};
 use ocode_tools::{ApprovalBroker, ApprovalRequest};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
@@ -29,10 +28,9 @@ use crate::event::{Approval, Out};
 use crate::feed::{COALESCE_WINDOW, Feed};
 use crate::hub::Shared;
 use crate::security::random_hex;
-use crate::store::{Checkpoint, Compaction, SessionMeta};
+use crate::store::{Compaction, SessionMeta};
 use crate::transcript::{FOLLOW_UP, trigger_name};
 use crate::util::{clip, lock};
-use crate::git;
 
 const MAX_REMEMBERED_STEERS: usize = 64;
 
@@ -209,7 +207,8 @@ impl Session {
     pub fn notify(&self) {
         let state = lock(&self.state);
         if !state.removed {
-            self.shared.announce("session.updated", &self.summary_of(&state));
+            self.shared
+                .announce("session.updated", &self.summary_of(&state));
         }
     }
 
@@ -221,7 +220,11 @@ impl Session {
         if self.shared.closing.load(Ordering::SeqCst) {
             return Err(ApiError::unavailable("the server is shutting down"));
         }
-        if state.actor.as_ref().is_none_or(|actor| actor.tx.is_closed()) {
+        if state
+            .actor
+            .as_ref()
+            .is_none_or(|actor| actor.tx.is_closed())
+        {
             let actor = self.start_actor(state)?;
             state.actor = Some(actor);
         }
@@ -289,16 +292,11 @@ impl Session {
         let session = self.clone();
         let label = clip(label.trim(), 200);
         let work = tokio::task::spawn_blocking(move || {
-            let Some((_, tree)) = git::snapshot(&session.cwd)? else {
+            // Outside a repository there is nothing to record.
+            let Ok(repo) = GitRepo::open(&session.cwd) else {
                 return Ok(());
             };
-            let checkpoint = Checkpoint {
-                id: format!("cp-{}", random_hex(8)?),
-                label,
-                created_at: now_millis(),
-                tree,
-            };
-            session.shared.meta.add_checkpoint(&session.id, &checkpoint)?;
+            let checkpoint = repo.create_checkpoint(&session.id, &label)?;
             session.emit(Out::Checkpoint { id: checkpoint.id });
             Ok::<_, ocode_core::OcodeError>(())
         });
@@ -381,12 +379,14 @@ impl EventSink for Sink {
                     trigger: trigger_name(*trigger).to_owned(),
                     tokens_before: *tokens_before,
                     tokens_after: *tokens_after,
+                    summary: summary.clone(),
                 };
-                if let Err(error) =
-                    session
+                // An attempt that shrank nothing left the transcript as it was.
+                if tokens_after < tokens_before
+                    && let Err(error) = session
                         .shared
                         .meta
-                        .record_compaction(&session.id, summary, &compaction)
+                        .record_compaction(&session.id, &compaction)
                 {
                     eprintln!("ocode ui: {error}");
                 }

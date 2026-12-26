@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ocode_config::Config;
 use ocode_core::{ApprovalDecision, Effort, PolicyMode, TaskId};
+use ocode_git::GitRepo;
 use ocode_protocol::Event;
 use ocode_runtime::{ApprovalRouter, ChatStore, profiles};
 use serde::{Deserialize, Serialize};
@@ -300,6 +301,9 @@ impl Hub {
         if text.trim().is_empty() {
             return Err(ApiError::invalid("text must not be empty"));
         }
+        if self.shared.closing.load(Ordering::SeqCst) {
+            return Err(ApiError::unavailable("the server is shutting down"));
+        }
         let session = self.open(id)?;
         let steered = {
             let mut state = lock(&session.state);
@@ -441,7 +445,10 @@ impl Hub {
                     "the model cannot change while the session is working",
                 ));
             }
-            let provider = patch.provider.clone().unwrap_or(state.meta.provider.clone());
+            let provider = patch
+                .provider
+                .clone()
+                .unwrap_or(state.meta.provider.clone());
             let model = patch.model.clone().unwrap_or(state.meta.model.clone());
             if provider.is_empty() || model.is_empty() {
                 return Err(ApiError::invalid("provider and model are required"));
@@ -466,11 +473,11 @@ impl Hub {
     }
 
     /// Reserves the session's directory for a checkpoint restore.
-    pub fn begin_restore(&self, session: &Arc<Session>) -> ApiResult<Restoring> {
+    pub fn begin_restore(&self, session: &Arc<Session>, root: &Path) -> ApiResult<Restoring> {
         let sessions = lock(&self.sessions);
         let shares_directory_with_work = sessions.values().any(|other| {
             other.id != session.id
-                && other.cwd == session.cwd
+                && other.cwd.starts_with(root)
                 && lock(&other.state).activity != Activity::Idle
         });
         let mut state = lock(&session.state);
@@ -525,6 +532,15 @@ impl Hub {
         }
         self.shared.store.delete(id)?;
         self.shared.meta.delete(id)?;
+        let checkpoints = (session.cwd.clone(), id.to_owned());
+        let removed = tokio::task::spawn_blocking(move || match GitRepo::open(&checkpoints.0) {
+            Ok(repo) => repo.delete_checkpoints(&checkpoints.1),
+            Err(_) => Ok(()),
+        })
+        .await;
+        if let Ok(Err(error)) = removed {
+            eprintln!("ocode ui: checkpoints of {id} were kept: {error}");
+        }
         lock(&self.sessions).remove(id);
         let gone = json!({"type": "session.deleted", "id": id});
         self.shared.publish(&gone);

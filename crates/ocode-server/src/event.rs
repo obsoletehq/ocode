@@ -29,7 +29,7 @@ pub(crate) enum Out {
         decision: ApprovalDecision,
     },
     Checkpoint {
-        id: String,
+        id: u32,
     },
     Failure {
         code: &'static str,

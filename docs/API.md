@@ -57,6 +57,9 @@ WebSocket upgrades.
   "version": "0.1.0",
   "protocol_version": 2,
   "project": {"root": "/work/app", "name": "app", "branch": "main"},
+  "git": {"available": true, "reason": null, "root": "/work/app", "branch": "main", "head": "4c2d…",
+    "upstream": null, "ahead": 0, "behind": 0, "staged": 0, "unstaged": 1, "untracked": 0,
+    "conflicted": 0, "operation": null, "linked_worktree": false},
   "providers": [{"name": "claude", "dialect": "claude_cli"}],
   "modes": ["plan", "ask", "safe", "bypass"],
   "efforts": ["off", "low", "medium", "high", "max"],
@@ -65,6 +68,7 @@ WebSocket upgrades.
 }
 ```
 
+`git.operation`: `merge`, `rebase`, `cherry_pick`, `revert` or `null`.
 `branch`, `defaults.provider`, `defaults.model` and `defaults.effort` may be `null`.
 
 ## Sessions
@@ -104,7 +108,8 @@ All fields optional; unknown fields are rejected.
 ```
 
 `cwd` must be an absolute path to an existing directory (default: the project root). Its project
-config supplies the other defaults. `201` with a session detail.
+config supplies the other defaults; a directory inside the project without its own
+`.ocode/config.toml` uses the project's. `201` with a session detail.
 
 ### `GET /api/sessions/{id}`
 
@@ -124,6 +129,9 @@ The session detail: the summary fields plus
   }
 }
 ```
+
+In a context meter, show `free_tokens - buffer_tokens` (not below 0) as free space: the buffer
+is kept in reserve for auto-compaction and is its own slice.
 
 `seq` is the last event included. Connect the WebSocket with `after={seq}` to continue without
 gaps or duplicates. `context` is `null` when the session cannot be started (for example its
@@ -147,7 +155,8 @@ directory is gone); the transcript is still returned.
 - `duration_ms` is `null` while thinking streams, or when unknown.
 - Tool and compaction `status`: `running`, `done`, `error`. `output` is live output (last 64 KiB),
   kept only while the session stays in memory. `result` is `null` while running.
-- A compaction loaded from disk may have `trigger` and token counts `null`.
+- A compaction loaded from disk may have `trigger` and token counts `null`. A compaction that
+  could not shrink anything has `tokens_after == tokens_before` and says why in `summary`.
 - `error` items are not persisted.
 
 ### `PATCH /api/sessions/{id}`
@@ -192,51 +201,68 @@ The body is required; `{}` is fine. `202`; progress arrives as `compaction.start
 
 The `context` object shown above.
 
-### `GET /api/sessions/{id}/diff`
+### `GET /api/sessions/{id}/diff?base=&name=&checkpoint=`
 
-Uncommitted changes (untracked files included) of the session's repository against `HEAD`.
+Changes of the working tree (untracked files included) of the session's repository. `base` is
+`head` (default, uncommitted changes), `branch` with `name` (since the merge base with it) or
+`checkpoint` with `checkpoint={cid}`. Paths are relative to the repository root.
 
 ```json
 {
   "is_repo": true,
-  "truncated": false,
+  "base": {"type": "head"},
+  "total_files": 1, "additions": 1, "deletions": 1, "truncated": false,
   "files": [{
-    "path": "src/a.rs", "old_path": null, "status": "modified", "binary": false,
+    "path": "src/a.rs", "old_path": null, "status": "modified", "untracked": false,
+    "binary": false, "old_mode": "100644", "new_mode": "100644",
     "additions": 1, "deletions": 1, "truncated": false,
     "hunks": [{
-      "header": "@@ -1,2 +1,2 @@", "old_start": 1, "old_lines": 2, "new_start": 1, "new_lines": 2,
+      "old_start": 1, "old_lines": 2, "new_start": 1, "new_lines": 2, "header": "fn main()",
       "lines": [
-        {"kind": "del", "text": "let a = 1;", "old_no": 1, "new_no": null},
-        {"kind": "add", "text": "let a = 2;", "old_no": null, "new_no": 1},
-        {"kind": "context", "text": "}", "old_no": 2, "new_no": 2}
+        {"kind": "removed", "content": "let a = 1;", "old_line": 1, "new_line": null, "no_newline": false},
+        {"kind": "added", "content": "let a = 2;", "old_line": null, "new_line": 1, "no_newline": false},
+        {"kind": "context", "content": "}", "old_line": 2, "new_line": 2, "no_newline": false}
       ]
     }]
   }]
 }
 ```
 
-`status`: `added`, `deleted`, `modified`, `renamed`. Without a repository `is_repo` is `false`;
-without a first commit `files` is empty. Large diffs set `truncated`.
+`status`: `added`, `modified`, `deleted`, `renamed`, `type_changed`. Without a usable repository
+the body is `{"is_repo": false, "reason": "…", "files": []}`.
 
 ### `GET /api/sessions/{id}/checkpoints`
 
-A checkpoint of the files is taken before every turn in a git repository with a commit.
+A checkpoint of the files is taken before every turn in a git repository. Newest first; at most 50
+are kept.
 
 ```json
-{"checkpoints": [{"id": "cp-9a1b2c3d4e5f6a7b", "label": "Fix the bug", "created_at": 1798300000000}]}
+{"checkpoints": [{"id": 3, "session": "c-0f3a9b21cd", "commit": "9a1b…", "label": "Fix the bug",
+  "created_at_ms": 1798300000000, "head": "4c2d…", "skipped": []}]}
 ```
 
-### `POST /api/sessions/{id}/checkpoints/{checkpoint}/restore`
+### `POST /api/sessions/{id}/checkpoints/{cid}/restore`
 
-No body. Puts the files back as they were: changed files are reverted and files created since are
-deleted. Ignored files, the git index, commits and the conversation are not touched. The state
-before the restore is saved as a new checkpoint.
+No body. Makes the files match the checkpoint. Ignored files, the git index, commits and the
+conversation are not touched. The state before is saved as checkpoint `undo`.
 
 ```json
-{"files": ["src/a.rs", "new.txt"], "undo": "cp-0011223344556677"}
+{"restored": ["src/a.rs"], "removed": ["new.txt"], "skipped": [{"path": "big.bin", "reason": "…"}], "undo": 4}
 ```
 
-`409 busy` while any session in the same directory is working.
+### `POST /api/sessions/{id}/revert`
+
+Puts single files back to their content in `base` (default `{"type": "head"}`), deleting those it
+lacks. Give both names of a renamed file.
+
+```json
+{"paths": ["src/a.rs"], "base": {"type": "checkpoint", "session": "c-0f3a9b21cd", "id": 3}}
+```
+
+The base may also be `{"type": "branch", "name": "main"}`. Returns the same shape as restore.
+
+Restore and revert answer `409 busy` while any session in the same repository is working, and
+`422 git_error` for a path outside the repository.
 
 ## Approvals
 
@@ -257,7 +283,7 @@ before the restore is saved as a new checkpoint.
 {
   "default_role": "worker",
   "roles": [{"role": "worker", "provider": "claude", "model": "sonnet", "effort": "medium", "context_window": 200000}],
-  "providers": [{"name": "claude", "dialect": "claude_cli", "ready": true, "models": ["opus", "sonnet", "haiku"], "error": null}]
+  "providers": [{"name": "claude", "dialect": "claude_cli", "ready": true, "models": [{"id": "sonnet", "display_name": "sonnet", "context_window": null}], "error": null}]
 }
 ```
 
@@ -437,7 +463,7 @@ Text, thinking and tool output deltas are merged over about 30 ms.
 | `mode.changed` | `mode` | |
 | `model.changed` | `model` | |
 | `session.renamed` | `title` | |
-| `checkpoint.created` | `id` | |
+| `checkpoint.created` | `id` (number) | |
 | `budget.warning`, `budget.exceeded` | `snapshot` | |
 | `turn.completed` | `stop`, `duration_ms`, `snapshot` | the session is idle; items still `running` become `error` |
 | `error` | `code`, `message` | add an `error` item |

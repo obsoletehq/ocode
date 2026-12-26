@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use ocode_core::{Effort, OcodeError, PolicyMode, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionMeta {
@@ -17,20 +16,12 @@ pub(crate) struct SessionMeta {
     pub agent: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct Compaction {
     pub trigger: String,
     pub tokens_before: u64,
     pub tokens_after: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(crate) struct Checkpoint {
-    pub id: String,
-    pub label: String,
-    pub created_at: i64,
-    #[serde(skip)]
-    pub tree: String,
+    pub summary: String,
 }
 
 pub(crate) struct MetaStore {
@@ -54,13 +45,9 @@ impl MetaStore {
                     PRIMARY KEY (session_id, hash)
                 );
                 CREATE TABLE IF NOT EXISTS compactions (
-                    session_id TEXT NOT NULL, hash TEXT NOT NULL, trigger TEXT NOT NULL,
+                    session_id TEXT PRIMARY KEY, trigger TEXT NOT NULL,
                     tokens_before INTEGER NOT NULL, tokens_after INTEGER NOT NULL,
-                    PRIMARY KEY (session_id, hash)
-                );
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, tree TEXT NOT NULL,
-                    label TEXT NOT NULL, created_at INTEGER NOT NULL
+                    summary TEXT NOT NULL
                 );",
             )
             .map_err(map_sqlite)?;
@@ -127,7 +114,6 @@ impl MetaStore {
             "DELETE FROM session_meta WHERE id = ?1",
             "DELETE FROM thinking WHERE session_id = ?1",
             "DELETE FROM compactions WHERE session_id = ?1",
-            "DELETE FROM checkpoints WHERE session_id = ?1",
         ] {
             connection
                 .execute(statement, params![id])
@@ -160,85 +146,41 @@ impl MetaStore {
         Ok(duration.and_then(|value| u64::try_from(value).ok()))
     }
 
-    /// Remembers that the message holding `summary` is a compaction, not something the user said.
-    pub fn record_compaction(
-        &self,
-        session_id: &str,
-        summary: &str,
-        compaction: &Compaction,
-    ) -> Result<()> {
+    /// Keeps the figures of the latest compaction, the only one still in the transcript.
+    pub fn record_compaction(&self, session_id: &str, compaction: &Compaction) -> Result<()> {
         self.connect()?
             .execute(
                 "INSERT OR REPLACE INTO compactions
-                 (session_id, hash, trigger, tokens_before, tokens_after)
+                 (session_id, trigger, tokens_before, tokens_after, summary)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     session_id,
-                    hash(summary),
                     compaction.trigger,
                     compaction.tokens_before as i64,
-                    compaction.tokens_after as i64
+                    compaction.tokens_after as i64,
+                    compaction.summary
                 ],
             )
             .map_err(map_sqlite)?;
         Ok(())
     }
 
-    pub fn compaction(&self, session_id: &str, summary: &str) -> Result<Option<Compaction>> {
+    pub fn compaction(&self, session_id: &str) -> Result<Option<Compaction>> {
         self.connect()?
             .query_row(
-                "SELECT trigger, tokens_before, tokens_after FROM compactions
-                 WHERE session_id = ?1 AND hash = ?2",
-                params![session_id, hash(summary)],
+                "SELECT trigger, tokens_before, tokens_after, summary FROM compactions
+                 WHERE session_id = ?1",
+                params![session_id],
                 |row| {
                     Ok(Compaction {
                         trigger: row.get(0)?,
                         tokens_before: row.get::<_, i64>(1)?.max(0) as u64,
                         tokens_after: row.get::<_, i64>(2)?.max(0) as u64,
+                        summary: row.get(3)?,
                     })
                 },
             )
             .optional()
-            .map_err(map_sqlite)
-    }
-
-    pub fn add_checkpoint(&self, session_id: &str, checkpoint: &Checkpoint) -> Result<()> {
-        self.connect()?
-            .execute(
-                "INSERT INTO checkpoints (id, session_id, tree, label, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    checkpoint.id,
-                    session_id,
-                    checkpoint.tree,
-                    checkpoint.label,
-                    checkpoint.created_at
-                ],
-            )
-            .map_err(map_sqlite)?;
-        Ok(())
-    }
-
-    /// Newest first.
-    pub fn checkpoints(&self, session_id: &str) -> Result<Vec<Checkpoint>> {
-        let connection = self.connect()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id, label, created_at, tree FROM checkpoints
-                 WHERE session_id = ?1 ORDER BY created_at DESC, rowid DESC",
-            )
-            .map_err(map_sqlite)?;
-        let rows = statement
-            .query_map(params![session_id], |row| {
-                Ok(Checkpoint {
-                    id: row.get(0)?,
-                    label: row.get(1)?,
-                    created_at: row.get(2)?,
-                    tree: row.get(3)?,
-                })
-            })
-            .map_err(map_sqlite)?;
-        rows.collect::<std::result::Result<_, _>>()
             .map_err(map_sqlite)
     }
 }

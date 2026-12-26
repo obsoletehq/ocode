@@ -69,7 +69,9 @@ fn without_credentials(url: &str) -> String {
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
     format!("{scheme}://{host}{tail}")
 }
 
@@ -108,7 +110,9 @@ pub(crate) fn read(root: &Path) -> ApiResult<Value> {
 /// Applies `changes` to the global config; `null` removes a key.
 pub(crate) fn write(path: &Path, changes: &Map<String, Value>) -> ApiResult<()> {
     if let Some(key) = changes.keys().find(|key| !is_allowed(key)) {
-        return Err(ApiError::invalid(format!("setting {key:?} cannot be changed")));
+        return Err(ApiError::invalid(format!(
+            "setting {key:?} cannot be changed"
+        )));
     }
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,

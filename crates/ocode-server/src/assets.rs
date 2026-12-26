@@ -105,7 +105,9 @@ fn is_fingerprinted(path: &str) -> bool {
     };
     stem.rsplit_once(['-', '.']).is_some_and(|(_, hash)| {
         hash.len() >= 8
-            && hash.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && hash
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
             && hash.chars().any(|ch| ch.is_ascii_digit())
     })
 }

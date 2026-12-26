@@ -20,10 +20,9 @@ const SYNTHETIC_PREFIXES: [&str; 4] = [
     "Do not end your turn with a menu of options.",
     "You have tools for this. Call web_search",
 ];
-const CHECKPOINT_PREFIXES: [&str; 2] = [
-    "Compacted history checkpoint",
-    "Earlier turns were compacted",
-];
+/// How a compacted history begins, and the reply the runtime puts after it.
+const SUMMARY_OPEN: &str = "<compaction-summary>";
+const SUMMARY_ACK: &str = "Understood. I will continue from this summary.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -100,43 +99,50 @@ impl Transcript {
 
     fn stored_user(&mut self, session_id: &str, message: &Message, meta: &MetaStore) {
         self.stored_results(message);
-        let text = message.text();
-        if text.is_empty()
+        let mut said = String::new();
+        for block in &message.content {
+            let ContentBlock::Text { text } = block else {
+                continue;
+            };
+            if text.starts_with(SUMMARY_OPEN) {
+                self.stored_compaction(session_id, text, meta);
+            } else {
+                said.push_str(text);
+            }
+        }
+        if said.is_empty()
             || SYNTHETIC_PREFIXES
                 .iter()
-                .any(|prefix| text.starts_with(prefix))
+                .any(|prefix| said.starts_with(prefix))
         {
             return;
         }
-        let marker = meta.compaction(session_id, &text).ok().flatten();
         let id = self.id();
-        if marker.is_some()
-            || CHECKPOINT_PREFIXES
-                .iter()
-                .any(|prefix| text.starts_with(prefix))
-        {
-            self.items.push(Item::Compaction {
-                id,
-                status: Status::Done,
-                trigger: marker.as_ref().map(|marker| marker.trigger.clone()),
-                tokens_before: marker.as_ref().map(|marker| marker.tokens_before),
-                tokens_after: marker.as_ref().map(|marker| marker.tokens_after),
-                summary: Some(text),
-            });
-        } else {
-            self.items.push(Item::User {
-                id,
-                text,
-                steered: false,
-            });
-        }
+        self.items.push(Item::User {
+            id,
+            text: said,
+            steered: false,
+        });
+    }
+
+    fn stored_compaction(&mut self, session_id: &str, block: &str, meta: &MetaStore) {
+        let marker = meta.compaction(session_id).ok().flatten();
+        let id = self.id();
+        self.items.push(Item::Compaction {
+            id,
+            status: Status::Done,
+            trigger: marker.as_ref().map(|marker| marker.trigger.clone()),
+            tokens_before: marker.as_ref().map(|marker| marker.tokens_before),
+            tokens_after: marker.as_ref().map(|marker| marker.tokens_after),
+            summary: Some(marker.map_or_else(|| block.to_owned(), |marker| marker.summary)),
+        });
     }
 
     fn stored_assistant(&mut self, session_id: &str, message: &Message, meta: &MetaStore) {
         for block in &message.content {
             let id = self.id();
             match block {
-                ContentBlock::Text { text } if !text.is_empty() => {
+                ContentBlock::Text { text } if !text.is_empty() && text != SUMMARY_ACK => {
                     self.items.push(Item::Assistant {
                         id,
                         text: text.clone(),
@@ -432,7 +438,8 @@ mod tests {
         let (_dir, meta) = meta();
         meta.record_thinking("s", "hmm", 700).unwrap();
         let messages = [
-            Message::user("Earlier turns were compacted; continue from recent context."),
+            Message::user("<compaction-summary>\nwork so far\n</compaction-summary>"),
+            Message::assistant(SUMMARY_ACK),
             Message::user("fix it"),
             Message::new(
                 Role::Assistant,

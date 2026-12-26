@@ -1750,6 +1750,7 @@ dependencies = [
  "ocode-config",
  "ocode-core",
  "ocode-git",
+ "ocode-llm",
  "ocode-protocol",
  "ocode-runtime",
  "ocode-tools",

@@ -7,7 +7,6 @@ mod error;
 mod event;
 mod feed;
 mod files;
-mod git;
 mod hub;
 mod login;
 mod models;
@@ -154,8 +153,8 @@ impl Server {
                 stopped.cancel();
             }
         };
-        let server = axum::serve(self.listener, api::router(app.clone()))
-            .with_graceful_shutdown(graceful);
+        let server =
+            axum::serve(self.listener, api::router(app.clone())).with_graceful_shutdown(graceful);
         let result = tokio::select! {
             result = std::future::IntoFuture::into_future(server) => result,
             () = async {
