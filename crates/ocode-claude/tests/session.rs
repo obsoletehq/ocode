@@ -54,6 +54,7 @@ impl Fake {
             resume: None,
             append_system_prompt: None,
             disable_tools: false,
+            trust_project_settings: false,
         }
     }
 
@@ -192,6 +193,7 @@ async fn stream_becomes_events_and_the_session_is_reused() {
         "--model haiku",
         "--effort low",
         "--permission-mode acceptEdits",
+        "--setting-sources user",
     ] {
         assert!(args.contains(flag), "{flag} missing in {args}");
     }
@@ -226,6 +228,7 @@ async fn approvals_answer_the_cli() {
                 let rules = answer["updatedPermissions"].as_array().unwrap();
                 assert_eq!(rules.len(), 1, "a mode change is not a rule");
                 assert_eq!(rules[0]["type"], "addRules");
+                assert_eq!(rules[0]["destination"], "session", "no settings file");
             }
             _ => assert!(answer.get("updatedPermissions").is_none()),
         }

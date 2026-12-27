@@ -482,6 +482,7 @@ impl ClaudeSession {
                 resume: self.resume.as_deref(),
                 append_system_prompt: self.options.append_system_prompt.as_deref(),
                 disable_tools: self.options.disable_tools,
+                trust_project_settings: self.options.trust_project_settings,
                 allow_bypass,
             }))
             .args(self.cli.extra_args());

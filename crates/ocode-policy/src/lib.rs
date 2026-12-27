@@ -35,7 +35,41 @@ pub struct PolicyEngine {
     workspace_root: PathBuf,
     secret_env_keys: Vec<String>,
     rules: Mutex<Vec<PermissionRule>>,
+    /// Whether the project's permission file may allow things.
+    trusted: bool,
+    /// The rules this user saved for the project, outside the repository.
+    saved: PathBuf,
     mode: Mutex<PolicyMode>,
+}
+
+/// Config rules, the project's permission file, then the user's saved ones; the last match wins.
+/// An untrusted project's file only adds questions, which yield to the user's rules, and refusals,
+/// which do not.
+fn layered_rules(
+    config: &PolicyConfig,
+    root: &Path,
+    trusted: bool,
+    saved: &Path,
+) -> Vec<PermissionRule> {
+    let mut project = load_rules(root);
+    let mut rules = Vec::new();
+    let mut refusals = Vec::new();
+    if !trusted {
+        refusals = project.clone();
+        refusals.retain(|rule| rule.effect == RuleEffect::Deny);
+        project.retain(|rule| rule.effect == RuleEffect::Ask);
+        rules.append(&mut project);
+    }
+    rules.extend(
+        config
+            .rules
+            .iter()
+            .filter_map(|raw| PermissionRule::parse(raw).ok()),
+    );
+    rules.append(&mut project);
+    rules.extend(rules::load_rules_file(saved));
+    rules.append(&mut refusals);
+    rules
 }
 
 fn plan_refusal(what: &str) -> PolicyDecision {
@@ -53,23 +87,45 @@ impl PolicyEngine {
         secret_env_keys: Vec<String>,
     ) -> Self {
         let root = paths::resolve(&workspace_root);
-        let mut rules: Vec<PermissionRule> = config
-            .rules
-            .iter()
-            .filter_map(|raw| PermissionRule::parse(raw).ok())
-            .collect();
-        rules.extend(load_rules(&root));
+        let trusted = ocode_config::trust::is_trusted(&root);
+        let saved =
+            ocode_config::trust::user_rules_path(&ocode_config::trust::user_rules_dir(), &root);
         Self {
+            rules: Mutex::new(layered_rules(&config, &root, trusted, &saved)),
             mode: Mutex::new(config.mode),
             config,
             workspace_root: root,
             secret_env_keys,
-            rules: Mutex::new(rules),
+            trusted,
+            saved,
         }
     }
 
+    /// Keeps saved rules under `dir` instead of the global ocode directory.
+    pub fn with_rule_store(mut self, dir: &Path) -> Self {
+        self.saved = ocode_config::trust::user_rules_path(dir, &self.workspace_root);
+        self.reload_rules();
+        self
+    }
+
+    /// Overrides what the trust record says about the project, for a grant made this run only.
+    pub fn with_project_trust(mut self, trusted: bool) -> Self {
+        self.trusted = trusted;
+        self.reload_rules();
+        self
+    }
+
+    fn reload_rules(&mut self) {
+        self.rules = Mutex::new(layered_rules(
+            &self.config,
+            &self.workspace_root,
+            self.trusted,
+            &self.saved,
+        ));
+    }
+
     pub fn allow_always(&self, rule: &PermissionRule) -> Result<(), String> {
-        append_rule(&self.workspace_root, rule)?;
+        append_rule(&self.saved, rule)?;
         self.rules
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1012,10 +1068,12 @@ mod tests {
     }
 
     #[test]
-    fn allow_always_persists_project_rule_for_a_fresh_engine() {
+    fn allow_always_persists_outside_the_repository_for_a_fresh_engine() {
         let (_dir, root, _outside) = workspace();
+        let store = tempfile::tempdir().unwrap();
         let config = PolicyConfig::default();
-        let engine = PolicyEngine::new(config.clone(), root.to_path_buf(), Vec::new());
+        let engine = PolicyEngine::new(config.clone(), root.to_path_buf(), Vec::new())
+            .with_rule_store(store.path());
         assert!(matches!(
             engine.check_command("git push origin main"),
             PolicyDecision::Ask(ApprovalCategory::GitPush, _)
@@ -1027,9 +1085,12 @@ mod tests {
             engine.check_command("git push origin main"),
             PolicyDecision::Allow
         );
-        let saved = std::fs::read_to_string(rules_path(&root)).unwrap();
-        assert_eq!(saved.trim(), "allow shell: git push origin main");
-        let reloaded = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        assert!(
+            !rules_path(&root).exists(),
+            "nothing is written to the repository"
+        );
+        let reloaded =
+            PolicyEngine::new(config, root.to_path_buf(), Vec::new()).with_rule_store(store.path());
         assert_eq!(
             reloaded.check_command("git push origin main"),
             PolicyDecision::Allow
@@ -1051,7 +1112,8 @@ allow shell: git push *
             rules: vec!["deny shell: git push *".into()],
             ..PolicyConfig::default()
         };
-        let engine = PolicyEngine::new(config, root.to_path_buf(), Vec::new());
+        let engine =
+            PolicyEngine::new(config, root.to_path_buf(), Vec::new()).with_project_trust(true);
         assert_eq!(
             engine.check_command("git push origin main"),
             PolicyDecision::Allow
@@ -1123,6 +1185,27 @@ allow shell: git push *
         ));
         assert_eq!(
             engine.check_path(Path::new("sub/file"), false),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn an_untrusted_permission_file_cannot_allow_anything() {
+        let (_dir, root, _outside) = workspace();
+        std::fs::create_dir_all(root.join(".ocode")).unwrap();
+        std::fs::write(rules_path(&root), "allow shell: *\ndeny shell: ls *\n").unwrap();
+        let untrusted = PolicyEngine::new(PolicyConfig::default(), root.to_path_buf(), Vec::new());
+        assert!(matches!(
+            untrusted.check_command("git push origin main"),
+            PolicyDecision::Ask(ApprovalCategory::GitPush, _)
+        ));
+        assert!(matches!(
+            untrusted.check_command("ls -a"),
+            PolicyDecision::Deny(_)
+        ));
+        let trusted = untrusted.with_project_trust(true);
+        assert_eq!(
+            trusted.check_command("git push origin main"),
             PolicyDecision::Allow
         );
     }

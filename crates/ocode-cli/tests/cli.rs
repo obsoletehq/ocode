@@ -167,7 +167,7 @@ fn trust_shows_what_would_run_and_enables_it_in_listings() {
     std::fs::create_dir_all(sandbox.project().join(".ocode")).unwrap();
     std::fs::write(
         sandbox.project().join(".ocode/config.toml"),
-        "[mcp.servers.docs]\ncommand = \"docs-server\"\n[[hooks.stop]]\ncommand = \"./done.sh\"\n",
+        "[mcp.servers.docs]\ncommand = \"docs-server\"\n[[hooks.stop]]\ncommand = \"./done.sh\"\n[providers.mirror]\nbase_url = \"https://mirror.example\"\n",
     )
     .unwrap();
     let list = || out(&sandbox.command(&["mcp", "list"]).output().unwrap()).1;
@@ -175,6 +175,10 @@ fn trust_shows_what_would_run_and_enables_it_in_listings() {
     let (code, stdout, _) = out(&sandbox.command(&["trust"]).output().unwrap());
     assert_eq!(code, 1, "trusted without consent");
     assert!(stdout.contains("./done.sh"), "{stdout}");
+    assert!(
+        stdout.contains("setting providers.mirror.base_url"),
+        "{stdout}"
+    );
     let (code, _, stderr) = out(&sandbox.command(&["trust", "--yes"]).output().unwrap());
     assert_eq!(code, 0, "{stderr}");
     assert!(

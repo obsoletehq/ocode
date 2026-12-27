@@ -7,13 +7,6 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiError, ApiResult};
 
-/// Identifies exactly what was shown, so consent cannot apply to something else.
-fn fingerprint(config: &Config) -> ApiResult<String> {
-    let bytes = serde_json::to_vec(&(&config.project_mcp, &config.project_hooks))
-        .map_err(|error| ApiError::internal(error.to_string()))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
-}
-
 pub(crate) fn describe(cwd: &Path) -> ApiResult<Value> {
     let config = Config::load(Some(cwd))?;
     let servers: Vec<Value> = config
@@ -53,16 +46,17 @@ pub(crate) fn describe(cwd: &Path) -> ApiResult<Value> {
     .collect();
     Ok(json!({
         "cwd": cwd.display().to_string(),
-        "has_extensions": config.has_project_extensions(),
+        "has_extensions": trust::has_anything_to_trust(cwd, &config),
+        "settings": trust::gated_summary(cwd, &config),
         "trusted": trust::is_config_trusted(cwd, &config),
-        "fingerprint": fingerprint(&config)?,
+        "fingerprint": trust::fingerprint(cwd, &config)?,
         "mcp_servers": servers,
         "hooks": hooks,
     }))
 }
 
 pub(crate) fn grant(cwd: &Path, seen: &str) -> ApiResult<Value> {
-    if fingerprint(&Config::load(Some(cwd))?)? != seen {
+    if trust::fingerprint(cwd, &Config::load(Some(cwd))?)? != seen {
         return Err(ApiError::conflict(
             "the project config changed; review it again",
         ));

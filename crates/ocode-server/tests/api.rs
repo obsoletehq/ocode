@@ -204,6 +204,8 @@ sessions_db = ".ocode/sessions.db"
             mock.base_url
         );
         std::fs::write(dir.path().join(".ocode/config.toml"), config).unwrap();
+        // The mock provider is a project setting, which only a trusted project may make.
+        ocode_config::trust::trust(dir.path()).unwrap();
         Self { dir, mock }
     }
 
@@ -497,7 +499,11 @@ async fn an_approval_survives_a_reload_and_approving_always_stores_the_rule() {
         std::fs::read_to_string(project.root().join("made.txt")).unwrap(),
         "hello world\n"
     );
-    let rules = std::fs::read_to_string(project.root().join(".ocode/permissions")).unwrap();
+    let rules = std::fs::read_to_string(ocode_config::trust::user_rules_path(
+        &ocode_config::trust::user_rules_dir(),
+        project.root(),
+    ))
+    .unwrap();
     assert!(rules.contains("allow write_file: made.txt"), "{rules}");
     let session = app.session(&id).await;
     assert_eq!(session["pending_approvals"], json!([]));

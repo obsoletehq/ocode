@@ -45,6 +45,10 @@ pub struct ClaudeSessionOptions {
     pub append_system_prompt: Option<String>,
     /// Plain completion without any tool.
     pub disable_tools: bool,
+    /// Whether the repository's own Claude files apply: project and local settings (hooks,
+    /// permission rules, env, plugins), `.mcp.json`, agents, skills and commands. Set it only for
+    /// a project the user trusted.
+    pub trust_project_settings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +207,7 @@ impl ClaudeCli {
             resume: None,
             append_system_prompt: system.map(String::from),
             disable_tools: true,
+            trust_project_settings: false,
         };
         let cli = Self {
             bin: self.bin.clone(),
