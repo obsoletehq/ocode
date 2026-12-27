@@ -9,6 +9,13 @@ export const transcript = {
   "transcript.find": "Find in session",
   "transcript.image": "Image: {alt}",
 
+  "code.copy": "Copy code",
+  "code.copied": "Copied",
+  "code.copyFailed": "Could not copy",
+  "code.wrap": "Wrap long lines",
+  "code.label": "Code",
+  "code.labelled": "Code, {language}",
+
   "thinking.live": "Thinking {t}",
   "thinking.done": "Thought for {t}",
   "thinking.plain": "Thought",
@@ -35,6 +42,7 @@ export const transcript = {
   "step.running": "Running",
   "step.fetching": "Fetching",
   "step.failed": "Failed",
+  "step.interrupted": "Interrupted",
   "step.denied": "Denied",
   "step.byYou": "by you",
   "step.timedOut": "Not answered in time",
@@ -60,6 +68,7 @@ export const transcript = {
 
   "notice.stopped": "You stopped this turn after {t}. Changes made so far are kept.",
   "notice.steps": "Step limit reached: {n} steps. The work so far is saved.",
+  "notice.stepsUnknown": "Step limit reached. The work so far is saved.",
   "notice.budget": "Budget reached: {used} of {max}.",
   "notice.providerFailed": "The model did not answer. Your message is kept.",
   "notice.providerLimit": "The provider's limit is reached.",
@@ -68,5 +77,14 @@ export const transcript = {
   "notice.tryAgain": "Try again",
   "notice.switchModel": "Switch model",
 
+  "find.previous": "Previous match",
+  "find.next": "Next match",
+  "find.close": "Close find",
+  "find.count": "{n} of {total}",
+  "find.none": "No matches",
+
+  "step.output": "Output of {name}",
+
+  "announce.done": "Finished.",
   "announce.finished": { one: "Finished. {n} file edited.", other: "Finished. {n} files edited." },
 } as const;
