@@ -20,6 +20,8 @@ pub enum Dialect {
     #[default]
     Openai,
     Anthropic,
+    /// OpenAI's Responses API.
+    OpenaiResponses,
     /// The user's installed `claude` binary, signed in with their plan.
     ClaudeCli,
 }
@@ -400,6 +402,7 @@ impl Default for GithubConfig {
 pub struct ProviderConfig {
     pub dialect: Dialect,
     pub base_url: String,
+    /// Empty for servers that take no key.
     pub api_key_env: String,
     pub anthropic_version: Option<String>,
     pub max_tokens_field: MaxTokensField,

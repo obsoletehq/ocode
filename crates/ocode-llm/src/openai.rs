@@ -311,14 +311,21 @@ fn parse_usage(value: Option<&Value>) -> Usage {
         .and_then(Value::as_u64)
         .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
         .unwrap_or(0);
+    let cache_creation_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|details| details.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     Usage {
-        input_tokens: prompt_tokens.saturating_sub(cache_read_tokens),
+        input_tokens: prompt_tokens
+            .saturating_sub(cache_read_tokens)
+            .saturating_sub(cache_creation_tokens),
         output_tokens: usage
             .get("completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_read_tokens,
-        cache_creation_tokens: 0,
+        cache_creation_tokens,
     }
 }
 
@@ -545,6 +552,7 @@ mod tests {
             stream,
             reasoning: true,
             history_thinking: true,
+            summary: true,
         };
         build_request(provider, &role(), request, Some(api_key), options)
     }

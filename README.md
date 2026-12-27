@@ -1,41 +1,200 @@
 # ocode
 
-Headless coding agent harness written in Rust. Runs locally, edits the workspace directly, and streams its work as NDJSON.
+A coding agent for the terminal, written in Rust. It reads and edits your project, runs commands
+under a permission policy, and uses the model you choose: your Claude plan or an API key.
 
 <img width="1344" height="336" alt="obsolete-banner2" src="https://github.com/user-attachments/assets/be8a9c7b-0fbd-450f-87e9-697236a0d6ed" />
 
-Two operating modes:
+Pre-release (`0.1.0`): expect breaking changes until the first tag.
 
-- **`direct`** (default) — answers, edits, and verification happen in the current workspace. No branches, no reviewers, no PR prompts.
-- **`pr`** (opt-in via `--workflow pr` or `workflow.default_mode`) — work happens in an isolated `git worktree` (`ocode/<task-id>`), passes an independent reviewer with a fresh context, and only then proposes a pull request.
-
-## Status
-
-Pre-release (`0.1.0`). The workspace builds and the protocol is at `v1`; expect breaking changes to internal crate APIs until the first tag.
-
-## Requirements
-
-- Rust 1.99+ (edition 2024); `rust-toolchain.toml` pins 1.100.1
-- Linux: `mold` as the configured linker (see `.cargo/config.toml`), or override the target rustflags
-- Optional CLI tools, auto-detected and used when present: `rg`/`bgrep`, `fd`/`bfd`, `jq`/`jaq`/`bjq`, `ast-grep`, `difftastic`, `rtk`, `repomix`, `gh`, `curl-impersonate` for browser-fingerprinted HTTP in `web_fetch`, and `moli` or `blood-browser` for rendering JavaScript pages
-
-## Install
-
-From a checkout:
-
-```sh
-./install.sh
-```
-
-Or without a checkout:
+## Quick start
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/obsoletehq/ocode/main/install.sh | sh
+ocode init          # choose a provider
+cd your-project
+ocode               # chat
+ocode run "fix the flaky test"
 ```
 
-The script detects macOS or Linux, installs Rust when missing, installs or updates `ocode` with `cargo install`, and installs the optional tools it knows how to fetch (`ripgrep`, `fd`, `jq`, `ast-grep`, `difftastic`, `gh`, `moli`, `blood-browser`, `curl-impersonate`). Set `OCODE_SKIP_OPTIONAL=1` to install only `ocode`.
+The installer installs Rust with rustup when it is missing and builds `ocode` with the pinned
+toolchain. It needs a C compiler and installs nothing else. To also install system packages
+(Homebrew on macOS, if missing) and the optional third-party tools (`ripgrep`, `fd`, `jq`,
+`ast-grep`, `difftastic`, `gh`, `moli`, `blood-browser`, `curl-impersonate`), ask for it:
 
-## Build and test
+```sh
+curl -fsSL https://raw.githubusercontent.com/obsoletehq/ocode/main/install.sh | sh -s -- --with-optional
+```
+
+From a checkout, run `./install.sh`. On Linux a checkout build links with `mold` when present.
+
+## Choosing a provider
+
+`ocode init` writes the global config. `ocode auth status` shows what is available.
+
+### Claude plan
+
+Install Claude Code, sign in, and point ocode at it:
+
+```sh
+ocode auth login claude       # runs `claude auth login`
+ocode init --provider claude
+```
+
+ocode starts the official, unmodified `claude` binary you installed. **ocode never sees your
+credentials**: it does not read, store, print or forward them, never calls Anthropic endpoints with
+a subscription token and does not imitate the Claude Code client. `ANTHROPIC_API_KEY` is removed
+from the environment of that process, so your plan is used rather than an API key.
+
+### API key
+
+Export the key and tell ocode the **name** of the variable. Keys are never written to disk, and a
+config file containing one is rejected.
+
+```sh
+export ANTHROPIC_API_KEY=...            # or OPENAI_API_KEY, OPENROUTER_API_KEY, ...
+ocode init --provider anthropic         # or openai, openrouter, custom
+```
+
+`custom` takes any OpenAI-compatible endpoint (`--base-url`, `--model`, `--key-env`).
+
+## Chat
+
+```
+model · effort · mode · context used · cost
+› your message
+```
+
+- Answers stream as Markdown with highlighted code. Thinking streams dimmed and collapses to
+  `Thought for 4s`. Tool calls show status, duration, a tail of live output and diffs for edits.
+- Type while the agent works and press Enter to steer it. Ctrl-C interrupts the turn; twice at the
+  prompt exits.
+- Alt-Enter, Ctrl-J or a trailing `\` starts a new line. Up and Ctrl-R search history. Tab completes
+  slash commands and `@files`.
+- Shift-Tab cycles `ask`, `safe` and `plan` (and `bypass` once you have chosen it).
+- `NO_COLOR` is respected. With piped input or output there is no line editor and no escape code.
+
+| Command | Does |
+| --- | --- |
+| `/help` | list commands |
+| `/model [provider/model]` | show or switch the model |
+| `/effort [off\|low\|medium\|high\|max]` | thinking effort |
+| `/mode [plan\|ask\|safe\|bypass]`, `/plan`, `/bypass` | permission mode |
+| `/context` | what fills the context window and when it auto-compacts |
+| `/compact [instructions]` | summarise older turns now |
+| `/diff`, `/undo`, `/redo` | inspect and rewind the work tree (git repositories) |
+| `/new`, `/sessions`, `/resume`, `/rename`, `/delete`, `/clear` | sessions |
+| `/mcp`, `/login`, `/exit` | MCP servers, Claude sign-in, leave |
+
+## Permission modes
+
+Choose with `--mode`, `/mode` or `policy.mode`.
+
+| Mode | Behaviour |
+| --- | --- |
+| `plan` | read-only; edits and mutating commands are denied |
+| `ask` | asks before every edit and every command not known to be read-only |
+| `safe` | default: workspace edits pass, risky actions ask |
+| `bypass` | never asks (`--bypass`, alias `--dangerously-skip-permissions`) |
+
+`deny` rules and `deny_commands` still refuse in `bypass` unless `ignore_deny_on_bypass` is set.
+An approval prompt is answered with a letter and Enter. Without a terminal, ocode refuses instead of
+asking.
+
+## Scripting
+
+```sh
+ocode run "explain this crate" --output-format json
+git diff | ocode run            # the prompt comes from standard input
+ocode run --continue "and the tests?"
+```
+
+`--output-format` is `text`, `json` (one result object) or `stream-json` (one event per line, then
+the result). `run` and `chat` take `--mode`, `--bypass`, `--model provider/model` and `--effort`.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | completed, or waiting for your answer |
+| 1 | failed |
+| 2 | invalid command line |
+| 3 | setup or configuration needed |
+| 4 | budget exceeded |
+| 5 | step limit reached |
+| 130 | interrupted |
+
+`ocode run --workflow pr` works in an isolated `git worktree`, has a fresh reviewer check the result
+and then proposes a pull request (`--yes` opens it without asking).
+
+## Other commands
+
+| Command | Does |
+| --- | --- |
+| `ocode ui [--port N] [--no-open]` | web interface on `127.0.0.1` |
+| `ocode session list\|show\|rename\|delete\|export\|import` | saved chats |
+| `ocode trust` | allow this project's MCP servers and hooks, after showing them |
+| `ocode mcp list` | configured MCP servers and whether they connect |
+| `ocode completions bash\|zsh\|fish\|powershell\|elvish` | shell completions |
+| `ocode doctor` | tools, providers, system resources |
+| `ocode serve` | NDJSON protocol on stdin and stdout |
+| `ocode status`, `ocode cleanup --dry-run` | task journal and leftover worktrees |
+| `ocode taste pending\|review\|export\|materialize` | learned preferences |
+
+## Configuration
+
+Two TOML layers, project keys winning:
+
+- Global: `~/Library/Application Support/ocode/config.toml` (macOS), `~/.config/ocode/config.toml`
+  (Linux), `%APPDATA%\ocode\config.toml` (Windows). `OCODE_HOME` overrides the directory.
+- Project: `.ocode/config.toml`.
+
+```toml
+[providers.anthropic]
+dialect = "anthropic"               # openai | anthropic | claude_cli
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"   # the variable's name, never the key
+
+[providers.claude]
+dialect = "claude_cli"              # no base_url, no key
+cli_bin = "claude"                  # global config only
+
+[roles.worker]                      # the model you chat with
+provider = "anthropic"
+model = "claude-sonnet-5-6"
+effort = "medium"                   # off | low | medium | high | max
+show_thinking = true
+context_window = 200000
+max_tokens = 16384
+
+[policy]
+mode = "safe"
+rules = ["allow shell: git push *", "deny edit: protected/*"]
+
+[runtime]
+auto_compact = true
+auto_compact_tokens = 0             # 0 = compaction_trigger_ratio of the window
+max_steps_per_task = 40
+
+[budgets]
+max_tokens_per_task = 250000
+max_cost_usd_per_task = 5.0
+
+[mcp.servers.example]
+command = "npx"                     # or url = "https://..."
+args = []
+
+[[hooks.pre_tool]]                  # also post_tool, session_start, stop
+matcher = "shell"
+command = "./check.sh"
+```
+
+Other roles, `coordinator`, `reviewer`, `extractor` and `subagent`, are routed independently.
+
+A project file is untrusted input: its MCP servers and hooks run only after `ocode trust`, and
+changing them asks again.
+
+Project instructions are read from `AGENTS.md`.
+
+## Contributing
 
 ```sh
 cargo build --workspace
@@ -43,78 +202,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-## Crates
-
-| Crate | Role |
-| --- | --- |
-| `ocode-core` | Shared types: messages, tool specs, budgets, modes, taste records, errors |
-| `ocode-config` | Two-layer TOML config (global + project `.ocode/config.toml`) |
-| `ocode-policy` | Path canonicalization, command risk categories, approvals, env scrubbing |
-| `ocode-taste` | Two-layer taste graph (SQLite WAL index + mergeable JSONL log) |
-| `ocode-llm` | OpenAI and Anthropic adapters, SSE streaming, retries, context compaction |
-| `ocode-exec` | Process tree control, timeouts, RTK wrapper, head+tail truncation |
-| `ocode-tools` | Tool registry, CLI autodetection, `doctor`, web fetch/search, computer use |
-| `ocode-git` | Worktrees, branch merge strategy, `difft`, `gh pr create`, cleanup |
-| `ocode-protocol` | NDJSON v1 protocol: sequence numbers, replay, delta backpressure |
-| `ocode-runtime` | Agent loop, subagent pool, budgets, crash recovery, PR flow |
-| `ocode-cli` | The `ocode` binary: `run`, `serve`, `status`, `cleanup`, `taste`, `doctor` |
-
-## Usage
-
-```sh
-ocode doctor                  # tools, linkers, providers, CPU/RAM, platform permissions
-ocode run "fix the flaky test" # run one task in direct mode
-ocode run --workflow pr "..." # run through the worktree + reviewer flow
-ocode serve                   # NDJSON protocol on stdin/stdout
-ocode status                  # task journal
-ocode cleanup --dry-run       # what would be removed
-ocode taste pending           # taste nodes awaiting review
-```
-
-The project root defaults to the current directory; override it with `--project <path>`.
-
-## Configuration
-
-Config is two layers, merged with project keys winning:
-
-- Global: `~/Library/Application Support/ocode/config.toml` (macOS), `~/.config/ocode/config.toml` (Linux), `%APPDATA%\ocode\config.toml` (Windows). `OCODE_HOME` overrides the root.
-- Project: `.ocode/config.toml`, committed with the repository.
-
-API keys are never stored in TOML. A provider only names the environment variable that holds the key:
-
-```toml
-[workflow]
-default_mode = "direct"
-
-[providers.openai]
-kind = "openai"
-base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-
-[roles]
-coordinator = { provider = "openai", model = "gpt-5" }
-worker = { provider = "openai", model = "gpt-5-mini" }
-reviewer = { provider = "openai", model = "gpt-5" }
-```
-
-Roles are routed independently: `coordinator`, `worker`, `reviewer`, `extractor`, `subagent`. Any OpenAI-compatible (`/chat/completions`) or Anthropic-compatible (`/messages`) endpoint works.
-
-## Taste graph
-
-Preferences are a graph, not a flat file: nodes carry type, scope, confidence, and edges (`refines`, `overrides`, `applies_to`, `caused_by`). Contradictions never erase history — a new node overrides the old one and lowers its confidence.
-
-- Global, per device: `taste.db`
-- Per project: `.ocode/taste.graph.jsonl` (committed, merge-friendly source of truth), `.ocode/taste.md` (human-readable export), `.ocode/local.db` (gitignored index, rebuilt from the JSONL)
-
-Resolution order: explicit instruction in the current turn, then project, then global.
-
-## Protocol
-
-`ocode serve` speaks newline-delimited JSON over stdin/stdout, version `1`: requests in, `Event` messages out, each carry a monotonically increasing sequence number for replay and delta coalescing.
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. It covers the workspace layout, how to add a tool or an LLM provider, the test bar, and commit conventions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout and conventions.
 
 ## License
 

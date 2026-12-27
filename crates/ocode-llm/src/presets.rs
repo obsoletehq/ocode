@@ -42,16 +42,23 @@ pub fn presets() -> Vec<ProviderPreset> {
         preset(
             "openai",
             "OpenAI",
+            // The API OpenAI recommends; compatible services mostly lack it.
             ProviderConfig {
-                max_tokens_field: MaxTokensField::MaxCompletionTokens,
+                dialect: Dialect::OpenaiResponses,
+                base_url: "https://api.openai.com/v1".into(),
+                api_key_env: "OPENAI_API_KEY".into(),
                 supports_temperature: false,
-                ..openai_compatible("https://api.openai.com/v1", "OPENAI_API_KEY")
+                ..ProviderConfig::default()
             },
         ),
         preset(
             "openrouter",
             "OpenRouter",
-            openai_compatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+            ProviderConfig {
+                // Sent back so tool loops keep their reasoning.
+                reasoning_field: Some("reasoning".into()),
+                ..openai_compatible("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY")
+            },
         ),
         preset(
             "gemini",
@@ -112,6 +119,8 @@ mod tests {
             ]
         );
         for preset in presets {
+            let responses = preset.config.dialect == Dialect::OpenaiResponses;
+            assert_eq!(responses, preset.name == "openai");
             let local = preset.config.base_url.starts_with("http://localhost");
             assert_eq!(
                 preset.config.api_key_env.is_empty(),

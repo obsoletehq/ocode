@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use ocode_config::{Config, app_data_dir, global_config_path, project_config_path};
+use ocode_config::{Config, Dialect, app_data_dir, global_config_path, project_config_path};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -119,11 +119,12 @@ pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
             .iter()
             .map(|(name, provider)| ProviderSummary {
                 name: name.clone(),
-                dialect: format!("{:?}", provider.dialect).to_lowercase(),
+                dialect: dialect_name(provider.dialect),
                 base_url: provider.base_url.clone(),
                 api_key_env: provider.api_key_env.clone(),
-                api_key_present: std::env::var(&provider.api_key_env)
-                    .is_ok_and(|value| !value.is_empty()),
+                // Keyless providers are not missing anything.
+                api_key_present: provider.api_key_env.is_empty()
+                    || std::env::var(&provider.api_key_env).is_ok_and(|value| !value.is_empty()),
             })
             .collect(),
         roles: config
@@ -150,6 +151,13 @@ pub fn collect(config: &Config, project_root: Option<&Path>) -> DoctorReport {
         linkers,
         config: config_summary,
         macos_permissions: macos_permissions(),
+    }
+}
+
+fn dialect_name(dialect: Dialect) -> String {
+    match serde_json::to_value(dialect) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{dialect:?}"),
     }
 }
 
@@ -223,17 +231,14 @@ pub fn render_text(report: &DoctorReport) -> String {
         out.push_str("  none configured\n");
     }
     for provider in &report.config.providers {
+        let key = match (provider.api_key_env.as_str(), provider.api_key_present) {
+            ("", _) => "key: not needed".to_owned(),
+            (name, true) => format!("key {name}: present"),
+            (name, false) => format!("key {name}: missing"),
+        };
         out.push_str(&format!(
-            "  {} ({} {}) key {}: {}\n",
-            provider.name,
-            provider.dialect,
-            provider.base_url,
-            provider.api_key_env,
-            if provider.api_key_present {
-                "present"
-            } else {
-                "missing"
-            }
+            "  {} ({} {}) {key}\n",
+            provider.name, provider.dialect, provider.base_url,
         ));
     }
     out.push_str("\nroles:\n");
@@ -357,5 +362,22 @@ mod tests {
         assert!(text.contains("rtk"));
         assert!(text.contains("config:"));
         assert!(text.contains("providers:"));
+    }
+
+    #[test]
+    fn keyless_provider_is_not_reported_as_missing_a_key() {
+        let mut config = Config::default();
+        config.providers.insert(
+            "local".into(),
+            ocode_config::ProviderConfig {
+                base_url: "http://localhost:1234/v1".into(),
+                ..Default::default()
+            },
+        );
+        let text = render_text(&collect(&config, None));
+        assert!(
+            text.contains("local (openai http://localhost:1234/v1) key: not needed"),
+            "{text}"
+        );
     }
 }

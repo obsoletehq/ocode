@@ -357,6 +357,7 @@ mod tests {
             input_tokens: 100,
             output_tokens: 50,
             cache_read_tokens: 10,
+            cache_creation_tokens: 0,
             estimated_cost_usd: 0.25,
             max_tokens: 1000,
             max_cost_usd: 5.0,
