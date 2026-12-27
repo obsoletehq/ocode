@@ -1,0 +1,8 @@
+.new { flex: 1; display: flex; flex-direction: column; justify-content: center; align-items: center; padding-bottom: 9vh; position: relative; overflow: hidden; min-height: 0; }
+.inner { width: 100%; max-width: calc(var(--w-column) + 48px); position: relative; }
+.heading { font-size: var(--fs-h1); font-weight: var(--fw-medium); letter-spacing: -0.018em; line-height: 1.25; margin: 0 var(--s-6) 22px; position: relative; text-wrap: balance; }
+.inner > div:last-child { position: relative; }
+@media (max-width: 639px) {
+  .new { justify-content: flex-end; padding-bottom: 0; }
+  .heading { margin: 0 var(--s-4) var(--s-4); }
+}

@@ -274,8 +274,8 @@ mandatory, not optional.
 - **JetBrains Mono** (variable, 400 to 600, SIL OFL 1.1) for code, paths, commands and diff counts. Ligatures off:
   a reviewer must see the real characters.
 - Bundle `latin`, `latin-ext`, `cyrillic` and `cyrillic-ext` WOFF2 subsets from `@fontsource-variable/golos-text`
-  and `@fontsource-variable/jetbrains-mono`, with their licence files. Preload the two Latin subsets, and the
-  Cyrillic ones when the UI language is Russian.
+  and `@fontsource-variable/jetbrains-mono`, with their licence files. Preload the two Latin subsets. Other subsets load
+  when a glyph needs them.
 - `font-display: swap`, with fallback `@font-face` rules over `local("Arial")` and `local("Menlo")` that set
   `size-adjust`, `ascent-override` and `descent-override`, so the swap does not move lines.
 - Golos digits are proportional by default. `body` sets `font-variant-numeric: tabular-nums`; timers and token
@@ -680,7 +680,7 @@ As in the user's reference, top to bottom:
 5. "Compact now", with a small "with instructions" option that opens a text field. Disabled while running, with the reason as tooltip.
 6. This turn's cost and tokens from the last `snapshot`, when the cost is above 0. For the Claude plan show tokens only.
 
-Token format: under 1,000 as is; then `7K`, `41.2K`, `156K`, `1M`, `1.2M`; at most one decimal, no trailing `.0`; in Russian `41,2K`.
+Token format: under 1,000 as is; then `7K`, `41.2K`, `156K`, `1M`, `1.2M`; at most one decimal, no trailing `.0`.
 
 The composer shows the same value as a 16 px ring and percentage of the window. It stays neutral at every value: compaction is automatic, not the user's move. Only with auto-compact off, above 85%, it
 becomes `--danger-fg` with "Context almost full" as the tooltip.
@@ -724,7 +724,7 @@ Left list of sections 168, content up to 640. Under 640 px one page with heading
 
 | Section | Contents |
 | --- | --- |
-| General | theme (System, Dark, Light), language (English, Русский), text size, Shift+Tab, notifications: all local |
+| General | theme (System, Dark, Light), text size, Shift+Tab, notifications: all local |
 | Models | `roles.worker.*`: model, effort, show thinking, context window, max output tokens |
 | Permissions | `policy.mode`, explanation of modes, where rules are stored |
 | Context | auto-compact and threshold |
@@ -737,7 +737,7 @@ A key in `overridden_by_project` shows "Set by this project in `.ocode/config.to
 
 ### 4.23 Command palette
 
-`⌘K`. Dialog, 620 wide, 14% from the top. One field, results grouped: Sessions (title and project, waiting first), Actions, Settings. Fuzzy match over both languages and over the text typed in the
+`⌘K`. Dialog, 620 wide, 14% from the top. One field, results grouped: Sessions (title and project, waiting first), Actions, Settings. Fuzzy match, also over text typed in the
 wrong keyboard layout (`ыуыы` finds `sess`). Empty query: waiting sessions, then 5 recent, then actions. Actions show their shortcut. `/` in an empty composer opens a menu with the same actions limited to this
 session, using the terminal's names: `/model`, `/effort`, `/mode`, `/plan`, `/bypass`, `/context`, `/compact`, `/diff`, `/undo`, `/new`, `/rename`, `/delete`, `/mcp`.
 
@@ -843,72 +843,77 @@ If a browser reserves a combination, the palette is the fallback; never intercep
 
 ## 6. Copy
 
+The interface is English only for now. There is no language setting and no second catalogue. Every string
+goes through the typed `useT` layer, with one catalogue per track in `web/src/i18n/en/`, so a language can be
+added later. Users do write in Russian: the fonts cover Cyrillic, and shortcuts and search work on a Russian
+keyboard layout.
+
 ### Voice
 
 - Plain, short, exact. Sentence case. A full stop after sentences, none after labels.
 - Name the effect, then the object: "Push commits to a remote?" A button says what will happen and keeps its name in the toast: Restore files, Restored.
 - Errors say what happened and what to do. No apology, no "Oops", no exclamation marks.
 - The agent has no personality in the UI: no "I", no jokes in loading states. The product is `ocode`.
-- Russian is written, not translated: «вы» in lower case, no calques, noun or passive forms for the agent's steps so it has no gender ("Чтение", "Готово за…"). Quotation marks « ». Use ё.
-- Commands, paths, config keys and mode names in config stay in English in both languages. Model output and server messages are never translated.
-- Plurals through `Intl.PluralRules` (Russian: one, few, many), numbers and times through `Intl`.
+- Permission modes are named as in the terminal: plan, ask, safe, bypass (as labels Plan, Ask, Safe, Bypass).
+- Commands, paths and config keys are written as they are typed. Model output and server messages are never rewritten.
+- Plurals through `Intl.PluralRules`, numbers and times through `Intl`.
 
 ### Strings
 
-| Key moment | English | Russian |
-| --- | --- | --- |
-| New session heading | What should change in {project}? | Что изменить в {project}? |
-| Placeholder | Describe a change or ask a question. @ for files, / for commands | Опишите изменение или задайте вопрос. @ для файлов, / для команд |
-| Placeholder, running | Add a message to the running turn | Дополните текущую задачу |
-| Placeholder, approval | Type to deny and say what to do instead | Напишите, что сделать вместо этого, и действие будет отклонено |
-| Sidebar | New session / Waiting for you / Sessions appear here. | Новая сессия / Ждут вас / Здесь появятся сессии. |
-| Tabs | Changes / Context / Checkpoints / Todos | Изменения / Контекст / Точки / Задачи |
-| Thinking | Thinking {t} / Thought for {t} | Размышление {t} / Размышление, {t} |
-| Ledger | Worked for {t} · {n} files read · {n} edited · {n} commands · {n} failed | Готово за {t} · прочитано файлов: {n} · изменено: {n} · команд: {n} · с ошибкой: {n} |
-| Steps | Read / Searched / Edited / Wrote / Ran / Fetched / Failed / Denied | Чтение / Поиск / Правка / Запись / Команда / Загрузка / Ошибка / Отклонено |
-| Steer note | Added while working | Добавлено во время работы |
-| Actions | Allow once / Always allow / Deny | Разрешить один раз / Разрешать всегда / Отклонить |
-| Rule | Always allow saves this rule to {file}: {rule} | «Разрешать всегда» сохранит правило в {file}: {rule} |
-| Timeout | Not answered in time. The action was refused. | Ответа не было, действие отклонено. |
-| Stopped | You stopped this turn after {t}. Changes made so far are kept. | Вы остановили работу через {t}. Сделанные изменения сохранены. |
-| Step limit | Step limit reached: {n} steps. The work so far is saved. | Достигнут предел: {n} шагов. Сделанное сохранено. |
-| Budget | Budget reached: {used} of {max}. | Бюджет исчерпан: {used} из {max}. |
-| Provider failure | The model did not answer. Your message is kept. | Модель не ответила. Ваше сообщение сохранено. |
-| Provider limit | The provider's limit is reached. | Достигнут лимит провайдера. |
-| Compaction | Compacting the context / Context compacted {a} to {b} | Сжатие контекста / Контекст сжат: с {a} до {b} |
-| Context | {p}% used / {a} of {b} / Auto-compact at / Auto-compact buffer / Free space / Compact now | Занято {p}% / {a} из {b} / Сжимать при / Резерв для сжатия / Свободно / Сжать сейчас |
-| Context help | Older messages are summarised when the context reaches this point. A lower value uses less of your limit. | На этой отметке старые сообщения заменяются кратким пересказом. Чем она ниже, тем меньше расходуется лимит. |
-| Categories | Messages / MCP tools / System tools / System prompt / Skills / MCP server instructions | Сообщения / Инструменты MCP / Системные инструменты / Системный промпт / Навыки / Инструкции серверов MCP |
-| Modes | Plan / Ask / Safe / Bypass | План / С вопросами / Безопасный / Без вопросов |
-| Mode texts | see 4.19 | Читает и ищет. Ничего не меняет. / Спрашивает перед каждой правкой и командой. / Свободно правит проект. Спрашивает перед рискованными действиями. / Никогда не спрашивает. Запрещающие правила действуют. |
-| Bypass dialog | Work without questions? / Turn on bypass / Cancel | Работать без вопросов? / Включить / Отмена |
-| Restore | Restore files / Restored to before "{label}" / Undo | Вернуть файлы / Файлы возвращены к состоянию до «{label}» / Отменить |
-| Revert | Revert {file} / Reverted {file} | Отменить правки в {file} / Правки в {file} отменены |
-| Trust | Let {project} run these on your computer? / Trust and run / Continue without | Разрешить {project} запускать это на вашем компьютере? / Доверять и запустить / Продолжить без них |
-| Reconnecting | Reconnecting. The agent keeps working. | Переподключение. Агент продолжает работать. |
-| Not running | ocode is not running. Start `ocode ui` again. | ocode не запущен. Снова выполните `ocode ui`. |
-| Link expired | This link has expired. Run `ocode ui` in a terminal and open the link it prints. | Ссылка устарела. Выполните `ocode ui` в терминале и откройте новую. |
-| Setup heading | Choose how ocode reaches a model | Выберите, как ocode подключится к модели |
-| Setup note | ocode never sees or stores your credentials. | ocode не видит и не хранит ваши учётные данные. |
-| Claude plan | Uses your Pro or Max subscription. No API key. / Sign in | Использует вашу подписку Pro или Max. Ключ не нужен. / Войти |
-| Busy | You can switch when this turn ends. | Можно сменить, когда работа завершится. |
-| Delete session | Delete "{title}"? The conversation cannot be recovered. Files are not touched. / Delete | Удалить «{title}»? Переписку нельзя восстановить. Файлы не изменятся. / Удалить |
-| Finished (announced) | Finished. {n} files edited. | Готово. Изменено файлов: {n}. |
+| Key moment | English |
+| --- | --- |
+| New session heading | What should change in {project}? |
+| Placeholder | Describe a change or ask a question. @ for files, / for commands |
+| Placeholder, running | Add a message to the running turn |
+| Placeholder, approval | Type to deny and say what to do instead |
+| Sidebar | New session / Waiting for you / Sessions appear here. |
+| Tabs | Changes / Context / Checkpoints / Todos |
+| Thinking | Thinking {t} / Thought for {t} |
+| Ledger | Worked for {t} · {n} files read · {n} edited · {n} commands · {n} failed |
+| Steps | Read / Searched / Edited / Wrote / Ran / Fetched / Failed / Denied |
+| Steer note | Added while working |
+| Actions | Allow once / Always allow / Deny |
+| Rule | Always allow saves this rule to {file}: {rule} |
+| Timeout | Not answered in time. The action was refused. |
+| Stopped | You stopped this turn after {t}. Changes made so far are kept. |
+| Step limit | Step limit reached: {n} steps. The work so far is saved. |
+| Budget | Budget reached: {used} of {max}. |
+| Provider failure | The model did not answer. Your message is kept. |
+| Provider limit | The provider's limit is reached. |
+| Compaction | Compacting the context / Context compacted {a} to {b} |
+| Context | {p}% used / {a} of {b} / Auto-compact at / Auto-compact buffer / Free space / Compact now |
+| Context help | Older messages are summarised when the context reaches this point. A lower value uses less of your limit. |
+| Categories | Messages / MCP tools / System tools / System prompt / Skills / MCP server instructions |
+| Modes | Plan / Ask / Safe / Bypass |
+| Mode texts | see 4.19 |
+| Bypass dialog | Work without questions? / Turn on bypass / Cancel |
+| Restore | Restore files / Restored to before "{label}" / Undo |
+| Revert | Revert {file} / Reverted {file} |
+| Trust | Let {project} run these on your computer? / Trust and run / Continue without |
+| Reconnecting | Reconnecting. The agent keeps working. |
+| Not running | ocode is not running. Start `ocode ui` again. |
+| Link expired | This link has expired. Run `ocode ui` in a terminal and open the link it prints. |
+| Setup heading | Choose how ocode reaches a model |
+| Setup note | ocode never sees or stores your credentials. |
+| Claude plan | Uses your Pro or Max subscription. No API key. / Sign in |
+| Busy | You can switch when this turn ends. |
+| Delete session | Delete "{title}"? The conversation cannot be recovered. Files are not touched. / Delete |
+| Finished (announced) | Finished. {n} files edited. |
 
 ### Approval text by category
 
-| `category` | Title | Consequence | In the sidebar | Title, RU | Consequence, RU | In the sidebar, RU |
-| --- | --- | --- | --- | --- | --- | --- |
-| `shell_destructive` | Run a destructive command? | It can delete or overwrite files. | Wants to run a destructive command | Выполнить опасную команду? | Она может удалить или перезаписать файлы. | Хочет выполнить опасную команду |
-| `shell_network` | Run a command that uses the network? | It can send data out or download code. | Wants network access | Выполнить команду с доступом в сеть? | Она может отправить данные или загрузить код. | Хочет выйти в сеть |
-| `outside_worktree` | Read outside the project? | This path is not in {project}. | Wants to read outside the project | Прочитать файл вне проекта? | Этот путь не входит в {project}. | Хочет читать вне проекта |
-| `write_outside` | Write outside the project? | This path is not in {project}, so checkpoints do not cover it. | Wants to write outside the project | Записать файл вне проекта? | Этот путь не входит в {project}, точки его не сохраняют. | Хочет писать вне проекта |
-| `git_push` | Push commits to a remote? | The commits leave this computer. Others may see them. | Wants to push commits | Отправить коммиты в удалённый репозиторий? | Коммиты уйдут с этого компьютера. Их могут увидеть другие. | Хочет отправить коммиты |
-| `pr_create` | Open a pull request? | It becomes visible in the repository. | Wants to open a pull request | Открыть pull request? | Он станет виден в репозитории. | Хочет открыть pull request |
-| `web_access` | Open this address? | The request leaves this computer. | Wants to open a web page | Открыть этот адрес? | Запрос уйдёт с этого компьютера. | Хочет открыть веб-страницу |
-| `computer_use` | Control this computer? | It can click and type in your apps. | Wants to control this computer | Управлять этим компьютером? | Агент сможет нажимать и печатать в ваших программах. | Хочет управлять компьютером |
-| `permission_rule`, command | Run this command? | `description` | Wants to run a command | Выполнить эту команду? | `description` | Хочет выполнить команду |
-| `permission_rule`, edit | Edit this file? | `description` | Wants to edit a file | Изменить этот файл? | `description` | Хочет изменить файл |
+| `category` | Title | Consequence | In the sidebar |
+| --- | --- | --- | --- |
+| `shell_destructive` | Run a destructive command? | It can delete or overwrite files. | Wants to run a destructive command |
+| `shell_network` | Run a command that uses the network? | It can send data out or download code. | Wants network access |
+| `outside_worktree` | Read outside the project? | This path is not in {project}. | Wants to read outside the project |
+| `write_outside` | Write outside the project? | This path is not in {project}, so checkpoints do not cover it. | Wants to write outside the project |
+| `git_push` | Push commits to a remote? | The commits leave this computer. Others may see them. | Wants to push commits |
+| `pr_create` | Open a pull request? | It becomes visible in the repository. | Wants to open a pull request |
+| `web_access` | Open this address? | The request leaves this computer. | Wants to open a web page |
+| `computer_use` | Control this computer? | It can click and type in your apps. | Wants to control this computer |
+| `permission_rule`, command | Run this command? | `description` | Wants to run a command |
+| `permission_rule`, edit | Edit this file? | `description` | Wants to edit a file |
 
 An unknown category uses the `permission_rule` texts.
 
@@ -965,7 +970,7 @@ Checked in CI on the production build; timings with Playwright, on 4x CPU slowdo
 | --- | --- |
 | Initial JS, compressed | 180 KB |
 | Initial CSS, compressed | 25 KB |
-| Fonts loaded for one language | 120 KB |
+| Fonts loaded for Latin and Cyrillic text | 120 KB |
 | Total embedded assets, uncompressed | 3 MB |
 | First paint of the app from loopback | 300 ms |
 | Open a session with 2,000 items | 400 ms |
@@ -1008,17 +1013,17 @@ A mock API (`web/src/mock/`) replays recorded event logs with the real types, so
 
 | Track | Builds | Owns |
 | --- | --- | --- |
-| **A. Shell** | scaffold, tokens, fonts, `ui/` primitives, API client, store, sockets, routes, sidebar, rail, header, resizing, drawers, palette, connection states, auth page, i18n core, CI scripts | `web/*.{json,ts,html}`, `web/scripts`, `web/src/{contract,api,store,ui,shell,styles,i18n/core}`, `web/src/i18n/*/shell.ts` |
-| **B. Transcript** | turns, ledger, Markdown, highlighting, thinking, tool rows, live output, compaction, subagents, notices, scrolling, virtual list, find in session | `web/src/transcript`, `web/src/text`, `web/src/i18n/*/transcript.ts` |
-| **C. Dock** | composer, `@` and `/` menus, drafts, now line, approval, trust block, mode, model and effort, context ring, new session, notifications | `web/src/dock`, `web/src/new-session`, `web/src/i18n/*/dock.ts` |
-| **D. Panel and setup** | `DiffView`, Changes, Context, Checkpoints, Todos, toasts with undo for them, setup, settings, project extensions | `web/src/diff`, `web/src/panel`, `web/src/setup`, `web/src/settings`, `web/src/i18n/*/panel.ts` |
+| **A. Shell** | scaffold, tokens, fonts, `ui/` primitives, API client, store, sockets, routes, sidebar, rail, header, resizing, drawers, palette, connection states, auth page, i18n core, CI scripts | `web/*.{json,ts,html}`, `web/scripts`, `web/public`, `web/src/{contract,api,store,ui,shell,styles,mock,i18n/core}`, `web/src/i18n/en/shell.ts` |
+| **B. Transcript** | turns, ledger, Markdown, highlighting, thinking, tool rows, live output, compaction, subagents, notices, scrolling, virtual list, find in session | `web/src/transcript`, `web/src/text`, `web/src/i18n/en/transcript.ts` |
+| **C. Dock** | composer, `@` and `/` menus, drafts, now line, approval, trust block, mode, model and effort, context ring, new session, notifications | `web/src/dock`, `web/src/new-session`, `web/src/i18n/en/dock.ts` |
+| **D. Panel and setup** | `DiffView`, Changes, Context, Checkpoints, Todos, toasts with undo for them, setup, settings, project extensions | `web/src/diff`, `web/src/panel`, `web/src/setup`, `web/src/settings`, `web/src/i18n/en/panel.ts` |
 
 Order: A's contract commit; then all four in parallel against the mock; then the real server; then an end-to-end pass by one person. B publishes `CodeBlock` and D publishes `DiffView` early, as others use them. Shell integration
 of B, C and D is A's.
 
 ### Acceptance
 
-For every screen: both themes, both languages, 1440, 1100, 768 and 390 px, no horizontal page scroll, no axe violations, keyboard only, reduced motion, 200% zoom, zero CSP reports.
+For every screen: both themes, 1440, 1100, 768 and 390 px, no horizontal page scroll, no axe violations, keyboard only, reduced motion, 200% zoom, zero CSP reports.
 
 | Screen | Done when |
 | --- | --- |

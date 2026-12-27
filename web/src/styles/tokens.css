@@ -1,0 +1,141 @@
+/* ocode design tokens. Source of truth: this file is copied verbatim into web/src/styles/tokens.css. */
+:root {
+  /* type */
+  --font-ui: "Golos Text", "Golos Text Fallback", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrains Mono Fallback", ui-monospace, Menlo, Consolas, monospace;
+  --text-scale: 1;                                   /* 0.93 | 1 | 1.1, from Settings */
+  --fs-xs: calc(11.5px * var(--text-scale));         /* meta, counters, kbd */
+  --fs-sm: calc(12.5px * var(--text-scale));         /* tool rows, secondary UI */
+  --fs-ui: calc(13px * var(--text-scale));           /* default UI text */
+  --fs-read: calc(14.5px * var(--text-scale));       /* transcript prose, composer */
+  --fs-h3: calc(15px * var(--text-scale));
+  --fs-h2: calc(17px * var(--text-scale));
+  --fs-h1: calc(24px * var(--text-scale));           /* one per screen at most */
+  --fs-code: calc(12.5px * var(--text-scale));
+  --lh-ui: 1.4;
+  --lh-read: 1.6;
+  --lh-code: 1.55;
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-strong: 600;
+
+  /* space: 4 px base */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 20px;
+  --s-6: 24px; --s-8: 32px; --s-10: 40px; --s-14: 56px;
+
+  /* radii: smaller inside, larger outside */
+  --r-1: 4px;                                        /* kbd, inline code, meter ends */
+  --r-2: 6px;                                        /* buttons, rows, chips */
+  --r-3: 8px;                                        /* code blocks, menus, inputs */
+  --r-4: 12px;                                       /* dock, sheet, dialogs */
+  --r-full: 999px;
+
+  /* sizes */
+  --w-sidebar: 264px;                                /* 220 to 360 */
+  --w-rail: 52px;
+  --w-panel: 400px;                                  /* 320 to 50vw, max 760 */
+  --w-column: 720px;                                 /* transcript and dock */
+  --h-header: 48px;
+  --h-row: 30px;
+  --h-control: 28px;
+  --inset: 8px;                                      /* frame around the sheet */
+
+  /* motion */
+  --t-fast: 90ms;                                    /* hover, press */
+  --t-base: 160ms;                                   /* open, close, fold */
+  --t-slow: 240ms;                                   /* panel, drawer */
+  --t-orbit: 2400ms;                                 /* one turn of the running mark */
+  --ease-out: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.5, 0, 0.2, 1);
+
+  /* layers */
+  --z-sticky: 10; --z-dock: 20; --z-drawer: 40; --z-scrim: 50;
+  --z-dialog: 60; --z-menu: 70; --z-toast: 80; --z-tooltip: 90;
+}
+
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+  /* ground */
+  --bg-frame: #0E1115;                               /* window, sidebar */
+  --bg-surface: #15181D;                             /* the sheet */
+  --bg-raised: #1C2026;                              /* composer, menus, user message */
+  --bg-hover: #20252C;
+  --bg-active: #282E36;                              /* selected row, pressed */
+  --bg-code: #101317;
+  --bg-scrim: rgb(6 8 10 / 0.6);
+  /* ink */
+  --fg: #E3E6EA;
+  --fg-2: #A8AFB9;
+  --fg-3: #8F97A3;
+  --fg-disabled: #5C6470;                            /* never for information */
+  /* lines */
+  --line: #252A31;
+  --line-strong: #363D47;
+  --line-control: #6B7480;                           /* checkbox, input: 3:1 */
+  /* accent: "your move" */
+  --accent: #E6BC5C;
+  --accent-hover: #F0CB74;
+  --accent-ink: #1A1404;                             /* text on --accent */
+  --accent-fg: #E6BC5C;                              /* accent as text, glyph, focus ring */
+  --accent-soft: #2A2415;
+  --accent-line: #5E4E26;
+  /* status */
+  --ok-fg: #74BE8E;       --ok-soft: #17261F;
+  --danger-fg: #F0877F;   --danger-soft: #2C1D1F;    --danger-line: #5C3134;
+  --bypass-fg: #6CC3CC;   --bypass-soft: #152628;    --bypass-line: #35676D;
+  --link: #8AB4E8;
+  /* diff */
+  --diff-add: #14251D;    --diff-add-word: #183424;
+  --diff-del: #2A1B1E;    --diff-del-word: #452428;
+  /* syntax */
+  --syn-keyword: #C9A2E0; --syn-string: #9CC58A; --syn-number: #E0A878;
+  --syn-function: #8AB4E8; --syn-type: #7CC4C0;  --syn-comment: #8F97A3;
+  /* context meter, fixed order */
+  --ctx-messages: #3987E5; --ctx-mcp-tools: #D95926; --ctx-system-tools: #199E70;
+  --ctx-system-prompt: #C98500; --ctx-skills: #9085E9; --ctx-mcp-instructions: #D55181;
+  --ctx-buffer: #4A525E;   --ctx-free: #262C34;
+  /* depth: only things that float */
+  --shadow-menu: 0 0 0 1px var(--line-strong), 0 12px 32px rgb(0 0 0 / 0.45);
+  --shadow-dock: 0 8px 24px rgb(0 0 0 / 0.28);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-frame: #E9ECEF;
+  --bg-surface: #FBFCFD;
+  --bg-raised: #FFFFFF;
+  --bg-hover: #EFF1F4;
+  --bg-active: #E2E6EA;
+  --bg-code: #F3F5F7;
+  --bg-scrim: rgb(26 30 36 / 0.32);
+  --fg: #1A1E24;
+  --fg-2: #4B535E;
+  --fg-3: #5F6874;
+  --fg-disabled: #A3ABB5;
+  --line: #E0E4E8;
+  --line-strong: #CBD1D8;
+  --line-control: #7D8793;
+  --accent: #E6BC5C;
+  --accent-hover: #DBAE47;
+  --accent-ink: #1A1404;
+  --accent-fg: #76560A;
+  --accent-soft: #FBF1D9;
+  --accent-line: #DDBE72;
+  --ok-fg: #1E6E42;       --ok-soft: #E5F4EB;
+  --danger-fg: #B3322B;   --danger-soft: #FCEBE9;    --danger-line: #E9B4AF;
+  --bypass-fg: #0B6670;   --bypass-soft: #E0F2F4;    --bypass-line: #7FB9C0;
+  --link: #255FA6;
+  --diff-add: #E5F4EB;    --diff-add-word: #C9EAD5;
+  --diff-del: #FCEBE9;    --diff-del-word: #F9D8D4;
+  --syn-keyword: #7A3E9D; --syn-string: #2F6B2A; --syn-number: #8F4B0D;
+  --syn-function: #255FA6; --syn-type: #0B6670;  --syn-comment: #58616D;
+  --ctx-messages: #2A78D6; --ctx-mcp-tools: #EB6834; --ctx-system-tools: #1BAF7A;
+  --ctx-system-prompt: #EDA100; --ctx-skills: #4A3AA7; --ctx-mcp-instructions: #E87BA4;
+  --ctx-buffer: #A9B1BB;   --ctx-free: #E2E6EA;
+  --shadow-menu: 0 0 0 1px var(--line-strong), 0 12px 32px rgb(26 30 36 / 0.14);
+  --shadow-dock: 0 6px 20px rgb(26 30 36 / 0.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --t-fast: 0ms; --t-base: 0ms; --t-slow: 0ms; }
+}

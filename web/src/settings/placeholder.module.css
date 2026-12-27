@@ -1,0 +1,2 @@
+.page { width: 100%; max-width: 900px; margin: 0 auto; padding: 28px var(--s-6); overflow: auto; }
+.page h2 { font-size: var(--fs-h2); font-weight: var(--fw-strong); }

@@ -1,0 +1,2 @@
+.line { display: flex; align-items: center; gap: var(--s-2); min-height: 34px; padding: 3px var(--s-2) 3px 14px; border-bottom: 1px solid var(--line); color: var(--fg-2); font-size: var(--fs-sm); }
+.line span { flex: 1; }
