@@ -228,12 +228,16 @@ export function buildModel(input: ModelInput): Model {
     flush();
 
     const changed = changedFiles(items, input.cwd);
+    const footerAt = answer ? blocks.findLastIndex((block) => block.key === answer.id) + 1 : 0;
     for (const file of changed) {
       const name = file.path.slice(file.path.lastIndexOf("/") + 1);
       files.set(file.path, file.path);
       files.set(name, file.path);
     }
-    if (answer && !stopped) add({ kind: "footer", key: `F:${turn}`, text: answer.text, files: changed });
+    if (answer && !stopped) {
+      add({ kind: "footer", key: `F:${turn}`, text: answer.text, files: changed });
+      blocks.splice(footerAt, 0, blocks.pop()!);
+    }
     // A failure that the transcript already names needs no second notice.
     if (end && stopped && !(end.stop === "failed" && items.some((item) => item.kind === "error"))) {
       add({ kind: "end", key: `N:${turn}`, end, retry: user?.text ?? null, last });

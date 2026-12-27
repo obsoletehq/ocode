@@ -227,6 +227,25 @@ describe("Transcript", () => {
     await waitFor(() => expect(container.textContent).toContain("run 0"));
   });
 
+  it("follows the end, and never pulls back a reader who moved up", async () => {
+    fresh();
+    const { emit } = await mount([user("i1", "Go")], true);
+    const log = screen.getByRole("log");
+    let height = 5000;
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: () => height });
+    await emit({ type: "agent.delta", text: "one " });
+    expect(log.scrollTop).toBe(5000);
+    // No scroll event yet: the next delta may land before the browser delivers it.
+    log.scrollTop = 1000;
+    height = 6000;
+    await emit({ type: "agent.delta", text: "two" });
+    expect(log.scrollTop).toBe(1000);
+    expect(screen.getByRole("button", { name: "Latest" })).toBeTruthy();
+    fireEvent.keyDown(window, { code: "End" });
+    expect(log.scrollTop).toBe(6000);
+    expect(screen.queryByRole("button", { name: "Latest" })).toBeNull();
+  });
+
   it("finds in the session and opens the ledger that hides the match", async () => {
     fresh();
     await mount(work);

@@ -19,7 +19,7 @@
 .showAll { display: block; margin-top: var(--s-1); font-size: var(--fs-xs); color: var(--fg-3); text-decoration: underline; }
 .note { margin-top: var(--s-1); font-size: var(--fs-xs); color: var(--fg-3); }
 
-button.ledger, .userRow + .row > button.ledgerLine { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s-2); width: fit-content; max-width: 100%; min-height: 26px; margin-bottom: var(--s-2); color: var(--fg-3); font-size: var(--fs-sm); }
+.row > button.ledgerLine { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s-2); width: fit-content; max-width: 100%; min-height: 26px; margin-bottom: var(--s-2); color: var(--fg-3); font-size: var(--fs-sm); }
 .row > button.ledgerLine:hover { color: var(--fg-2); }
 .row > button.ledgerLine b { font-weight: var(--fw-medium); color: var(--fg-2); }
 .row > button.ledgerLine :is(b, span) ~ span::before { content: "·"; margin-right: var(--s-2); color: var(--fg-3); }

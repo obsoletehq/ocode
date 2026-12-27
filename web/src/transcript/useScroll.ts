@@ -42,9 +42,26 @@ export function useScroll(view: ViewState, positions: Positions) {
     }
   }, [scroller, view]);
 
+  /** Takes in a movement by the reader, also one whose scroll event has not arrived yet. */
+  const notice = useCallback(() => {
+    if (!scroller) return false;
+    const now = state.current;
+    const top = scroller.scrollTop;
+    if (Math.abs(top - now.lastTop) < 1) return false;
+    const distance = scroller.scrollHeight - top - scroller.clientHeight;
+    // Shrinking content clamps to the end: that is not the reader moving up.
+    const up = top < now.lastTop && distance > 1;
+    if (up && now.stuck) setStuck(false);
+    else if (!up && !now.stuck && top > now.lastTop && distance <= NEAR) setStuck(true);
+    now.lastTop = top;
+    record();
+    return true;
+  }, [scroller, record, setStuck]);
+
   const settle = useCallback(() => {
     if (!scroller) return;
     const now = state.current;
+    if (!now.kept) notice();
     const top = scroller.getBoundingClientRect().top;
     if (now.kept) {
       if (now.kept.isConnected) scroller.scrollTop += now.kept.getBoundingClientRect().top - top - now.keptTop;
@@ -63,7 +80,7 @@ export function useScroll(view: ViewState, positions: Positions) {
       }
     }
     now.lastTop = scroller.scrollTop;
-  }, [scroller, view, record, setStuck]);
+  }, [scroller, view, record, notice, setStuck]);
 
   useLayoutEffect(settle);
 
@@ -72,7 +89,7 @@ export function useScroll(view: ViewState, positions: Positions) {
     if (!scroller || !content) return;
     const observer = new ResizeObserver(settle);
     observer.observe(scroller);
-    observer.observe(content);
+    observer.observe(content, { box: "border-box" });
     return () => observer.disconnect();
   }, [scroller, content, settle]);
 
@@ -86,17 +103,6 @@ export function useScroll(view: ViewState, positions: Positions) {
     const onWheel = (event: WheelEvent) => event.deltaY < 0 && release();
     const onKey = (event: KeyboardEvent) =>
       ["ArrowUp", "PageUp", "Home"].includes(event.key) && release();
-    const onScroll = () => {
-      const now = state.current;
-      const top = scroller.scrollTop;
-      const distance = scroller.scrollHeight - top - scroller.clientHeight;
-      // Shrinking content clamps to the end: that is not the reader moving up.
-      if (top < now.lastTop - 1 && distance > 1) {
-        if (now.stuck) setStuck(false);
-      } else if (!now.stuck && top > now.lastTop && distance <= NEAR) setStuck(true);
-      now.lastTop = top;
-      record();
-    };
     const onSelection = () => {
       const selection = document.getSelection();
       const selecting = !!selection && !selection.isCollapsed && scroller.contains(selection.anchorNode);
@@ -104,17 +110,17 @@ export function useScroll(view: ViewState, positions: Positions) {
       state.current.selecting = selecting;
       if (ended) settle();
     };
-    scroller.addEventListener("scroll", onScroll, { passive: true });
+    scroller.addEventListener("scroll", notice, { passive: true });
     scroller.addEventListener("wheel", onWheel, { passive: true });
     scroller.addEventListener("keydown", onKey);
     document.addEventListener("selectionchange", onSelection);
     return () => {
-      scroller.removeEventListener("scroll", onScroll);
+      scroller.removeEventListener("scroll", notice);
       scroller.removeEventListener("wheel", onWheel);
       scroller.removeEventListener("keydown", onKey);
       document.removeEventListener("selectionchange", onSelection);
     };
-  }, [scroller, record, settle, setStuck]);
+  }, [scroller, record, settle, notice, setStuck]);
 
   return useMemo(
     () => ({
@@ -134,6 +140,8 @@ export function useScroll(view: ViewState, positions: Positions) {
       show(key: string, offset: number) {
         setStuck(false);
         view.anchor = { key, offset };
+        // The caller has just scrolled towards the block: that was not the reader.
+        if (scroller) state.current.lastTop = scroller.scrollTop;
         settle();
         // Near the end there is nothing to hold on to.
         if (scroller && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= NEAR) setStuck(true);

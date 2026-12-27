@@ -337,7 +337,7 @@ const Loaded = forwardRef<TranscriptHandle, TranscriptProps & { session: Session
   const wasRunning = useRef(running);
   useEffect(() => {
     if (wasRunning.current && !running) {
-      const footer = model.blocks.at(-1);
+      const footer = model.blocks.findLast((block) => block.kind === "footer");
       if (footer?.kind === "footer") {
         const done = footer.files.length ? t("announce.finished", { n: footer.files.length }) : t("announce.done");
         setAnnouncement(`${done} ${footer.text.slice(0, 200)}`);
