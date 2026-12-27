@@ -22,3 +22,11 @@
 .code :global(.hljs-emphasis) { font-style: italic; }
 .code :global(.hljs-strong) { font-weight: var(--fw-strong); }
 @media (pointer: coarse) { .more { min-height: var(--s-10); } }
+.output { max-height: 50dvh; }
+.red { color: var(--danger-fg); }
+.green { color: var(--syn-string); }
+.yellow { color: var(--syn-number); }
+.blue { color: var(--syn-function); }
+.magenta { color: var(--syn-keyword); }
+.cyan { color: var(--syn-type); }
+.gray { color: var(--syn-comment); }

@@ -1,5 +1,0 @@
-.scroll { flex: 1; min-height: 0; overflow: auto; }
-.column { width: 100%; max-width: calc(var(--w-column) + 48px); margin: 0 auto; padding: 28px var(--s-6) var(--s-8); }
-.user { margin: 0 0 var(--s-5) auto; width: fit-content; max-width: 86%; background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--r-4) var(--r-4) var(--r-1) var(--r-4); padding: 9px 14px; font-size: var(--fs-read); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.answer { font-size: var(--fs-read); line-height: var(--lh-read); margin-bottom: var(--s-4); white-space: pre-wrap; overflow-wrap: anywhere; }
-.step { color: var(--fg-2); font-size: var(--fs-sm); line-height: 27px; overflow-wrap: anywhere; }
