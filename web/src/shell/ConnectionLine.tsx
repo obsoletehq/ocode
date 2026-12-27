@@ -13,7 +13,7 @@ export function ConnectionLine() {
   return (
     <div className={css.line} role="status">
       {state === "reconnecting" && <StatusGlyph status="running" decorative />}
-      <span>{t(state === "down" ? "connection.down" : "connection.reconnecting")}</span>
+      <span className={css.text}>{t(state === "down" ? "connection.down" : "connection.reconnecting")}</span>
       {state === "down" && <Button onClick={app.wake}>{t("connection.retry")}</Button>}
     </div>
   );
