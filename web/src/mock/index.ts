@@ -43,6 +43,10 @@ export function createMockBackend(
   const scenario = options.scenario ?? "default";
   const speed = options.speed ?? 1;
   const now = options.now ?? Date.now;
+  // Sample sessions keep their times across reloads, so that read ones stay read.
+  const store = globalThis.sessionStorage;
+  const seededAt = Number(store?.getItem("ocode.mock.time")) || now();
+  store?.setItem("ocode.mock.time", String(seededAt));
   const sessions = new Map<string, Held>();
   const listListeners = new Set<(line: string) => void>();
   let created = 0;
@@ -77,7 +81,7 @@ export function createMockBackend(
     sessions.set(detail.id, held);
     return held;
   };
-  if (scenario !== "empty" && scenario !== "setup") seedSessions(now()).forEach(hold);
+  if (scenario !== "empty" && scenario !== "setup") seedSessions(seededAt).forEach(hold);
 
   const detailOf = ({ state }: Held): SessionDetail => ({
     ...state.summary,

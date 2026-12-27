@@ -22,6 +22,10 @@ interface Saved {
 
 export interface UiState extends Saved {
   drawer: "sidebar" | "panel" | null;
+  /** The session the delete question is about. */
+  deleting: string | null;
+  /** The session being renamed, and where the field is. */
+  renaming: { id: string; where: "sidebar" | "header" } | null;
   dialog: "palette" | "shortcuts" | null;
   expanded: boolean;
   focusFile: { path: string; nonce: number } | null;
@@ -41,6 +45,8 @@ const defaults: Saved = {
 export const uiStore = createStore<UiState>()((set, get) => ({
   ...readJson<Saved>(KEY, defaults),
   drawer: null,
+  deleting: null,
+  renaming: null,
   dialog: null,
   expanded: false,
   focusFile: null,
