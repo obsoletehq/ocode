@@ -39,8 +39,9 @@ describe("splitBlocks", () => {
 
 describe("Markdown", () => {
   it("re-parses only the last block when text is appended", async () => {
-    const { rerender } = render(view("First paragraph.\n\nSecond"));
-    await waitFor(() => expect(parsed).toEqual(["First paragraph.", "Second"]));
+    const { rerender, container } = render(view("First paragraph.\n\nSecond"));
+    // The fallback is the only paragraph with a class: wait for the parsed ones to be committed.
+    await waitFor(() => expect(container.querySelector("p[class]")).toBeNull());
     parsed.length = 0;
     rerender(view("First paragraph.\n\nSecond grows"));
     await waitFor(() => expect(parsed).toEqual(["Second grows"]));
