@@ -4,7 +4,8 @@ Goal: take ocode from a headless pre-release to a coding agent people can use ev
 polished UI, a Claude plan login that needs no API key, visible thinking, auto-compaction and a
 true bypass mode.
 
-Out of scope: `blood-browser` support is frozen. Do not extend it.
+Languages: new code is Rust (core, CLI, server, desktop shell) or TypeScript (web UI). No new code in
+Blood: ocode only calls the external `blood-browser` tool, and that glue gets fixes, not features.
 
 ## Phases
 
@@ -163,3 +164,11 @@ Errors are `{error: {code, message}}`.
 
 `cargo fmt --all --check`, clippy with `-D warnings` and all tests pass; each feature has a test that
 fails without it; each feature was used in the running app, not only in tests.
+
+## Later (not scheduled)
+
+Ideas the project owner wants kept in mind. Do not start them without an explicit request.
+
+- Browser control: the agent drives an isolated Chrome over the DevTools Protocol, from Rust. Needs images in tool results.
+- Computer use on macOS: per-app permission, background operation, blocked sensitive actions, instant stop.
+- Control of the user's own Chrome through an extension.

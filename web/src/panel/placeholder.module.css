@@ -1,0 +1,5 @@
+.panel { display: flex; flex-direction: column; min-height: 0; height: 100%; position: relative; }
+.panel > div { display: flex; flex-direction: column; min-height: 0; flex: 1; }
+.head { flex: none; height: var(--h-header); display: flex; align-items: center; padding: 0 40px 0 10px; border-bottom: 1px solid var(--line); overflow-x: auto; }
+.body { flex: 1; overflow: auto; padding: 18px var(--s-4); color: var(--fg-3); }
+.close { position: absolute; right: var(--s-2); top: 10px; }

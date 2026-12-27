@@ -1,0 +1,11 @@
+.dock { flex: none; width: 100%; max-width: calc(var(--w-column) + 48px); margin: 0 auto; padding: 0 var(--s-6) var(--s-4); }
+.box { border: 1px solid var(--line-strong); border-radius: var(--r-4); background: var(--bg-raised); box-shadow: var(--shadow-dock); }
+.box:focus-within { border-color: var(--line-control); }
+.input { display: block; width: 100%; border: 0; background: transparent; resize: none; outline: none; padding: var(--s-3) 14px var(--s-1); font-size: var(--fs-read); line-height: 1.5; }
+.bar { display: flex; justify-content: flex-end; gap: var(--s-2); padding: var(--s-1) var(--s-2) var(--s-2); }
+.ask { display: flex; flex-wrap: wrap; gap: var(--s-2); align-items: center; padding: var(--s-3) 14px; border-bottom: 1px solid var(--line); }
+.ask code { flex: 1 1 100%; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-code); }
+@media (max-width: 639px) {
+  .dock { padding: 0 var(--s-2) var(--s-2); }
+  .input { font-size: 16px; }
+}

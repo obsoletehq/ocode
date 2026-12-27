@@ -24,3 +24,8 @@ Thumbs.db
 
 # Local allow-always permission rules
 .ocode/permissions
+
+# Web app: `npm run build` writes into the server's assets; only the placeholder page is tracked.
+web/node_modules/
+crates/ocode-server/assets/*
+!crates/ocode-server/assets/index.html
