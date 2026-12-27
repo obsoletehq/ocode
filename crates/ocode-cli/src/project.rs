@@ -62,13 +62,16 @@ pub fn describe_extensions(config: &Config) -> Vec<String> {
 
 pub fn trust_project(root: &Path, yes: bool) -> Result<(), Failure> {
     let config = Config::load(Some(root))?;
-    if !config.has_project_extensions() {
-        println!("this project configures no MCP servers or hooks; nothing to trust");
+    if !trust::has_anything_to_trust(root, &config) {
+        println!("this project configures nothing that needs trust");
         return Ok(());
     }
-    println!("{} would run:", root.display());
+    println!("{} would run or change:", root.display());
     for line in describe_extensions(&config) {
         println!("  {line}");
+    }
+    for line in trust::gated_summary(root, &config) {
+        println!("  {}", one_line(&line));
     }
     if trust::is_config_trusted(root, &config) {
         println!("already trusted");
@@ -97,7 +100,7 @@ pub fn trust_project(root: &Path, yes: bool) -> Result<(), Failure> {
             "the project config changed while you were reading it; run `ocode trust` again",
         ));
     }
-    println!("trusted; changing these sections will ask again");
+    println!("trusted; changing any of this will ask again");
     Ok(())
 }
 

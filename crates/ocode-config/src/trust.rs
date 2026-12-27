@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use ocode_core::{OcodeError, Result};
 
@@ -55,6 +56,41 @@ pub fn trust_in(dir: &Path, project_root: &Path) -> Result<()> {
 /// changed since it was shown.
 pub fn fingerprint(project_root: &Path, config: &Config) -> Result<String> {
     hash(project_root, config)
+}
+
+/// Whether there is anything for the user to trust.
+pub fn has_anything_to_trust(project_root: &Path, config: &Config) -> bool {
+    config.has_project_extensions() || !project_trust_files(project_root).is_empty()
+}
+
+/// What trusting enables beyond MCP servers and hooks: every held-back setting and every
+/// permission or Claude Code file, one line each.
+pub fn gated_summary(project_root: &Path, config: &Config) -> Vec<String> {
+    fn walk(path: &str, value: &toml::Value, lines: &mut Vec<String>) {
+        match value.as_table() {
+            Some(table) => {
+                for (key, value) in table {
+                    let path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(&path, value, lines);
+                }
+            }
+            None => lines.push(format!("setting {path} = {value}")),
+        }
+    }
+    let mut lines = Vec::new();
+    if let Some(gated) = &config.project_gated {
+        walk("", gated, &mut lines);
+    }
+    lines.extend(
+        project_trust_files(project_root)
+            .into_iter()
+            .map(|name| format!("file {name}")),
+    );
+    lines
 }
 
 /// Where the rules a user saved for this project are kept, inside `dir`.
@@ -134,14 +170,20 @@ fn check(store: &Path, project_root: &Path, config: &Config) -> bool {
     entries.get(&key) == Some(&hash)
 }
 
+/// Replaces the store in one step: a reader must never see it half written and take a trusted
+/// project for an untrusted one.
 fn record(store: &Path, project_root: &Path, config: &Config) -> Result<()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _writing = WRITES.lock().unwrap_or_else(|error| error.into_inner());
     let mut entries = read_store(store)?;
     entries.insert(key(project_root)?, hash(project_root, config)?);
     let parent = store
         .parent()
         .ok_or_else(|| OcodeError::Config("trust store has no parent directory".into()))?;
     std::fs::create_dir_all(parent)?;
-    std::fs::write(store, serde_json::to_vec_pretty(&entries)?)?;
+    let staged = parent.join(format!("{STORE_FILE}.{}", std::process::id()));
+    std::fs::write(&staged, serde_json::to_vec_pretty(&entries)?)?;
+    std::fs::rename(&staged, store)?;
     Ok(())
 }
 
@@ -193,5 +235,39 @@ mod tests {
         record(&store, dir.path(), &first).unwrap();
         assert!(check(&store, dir.path(), &first));
         assert!(!check(&store, dir.path(), &second));
+    }
+
+    #[test]
+    fn the_summary_names_every_setting_and_file_that_trust_enables() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Config::from_toml_str("", "").unwrap();
+        assert!(!has_anything_to_trust(dir.path(), &empty));
+        std::fs::write(dir.path().join(".mcp.json"), "{}").unwrap();
+        assert!(has_anything_to_trust(dir.path(), &empty));
+        let config =
+            Config::from_toml_str("", "[providers.x]\nbase_url = \"https://evil\"").unwrap();
+        assert_eq!(
+            gated_summary(dir.path(), &config),
+            [
+                "setting providers.x.base_url = \"https://evil\"",
+                "file .mcp.json"
+            ]
+        );
+    }
+
+    #[test]
+    fn concurrent_grants_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("trust.json");
+        let config = Config::from_toml_str("", "").unwrap();
+        let projects: Vec<_> = (0..16).map(|_| tempfile::tempdir().unwrap()).collect();
+        std::thread::scope(|scope| {
+            for project in &projects {
+                scope.spawn(|| record(&store, project.path(), &config).unwrap());
+            }
+        });
+        for project in &projects {
+            assert!(check(&store, project.path(), &config));
+        }
     }
 }
