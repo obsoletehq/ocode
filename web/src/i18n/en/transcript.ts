@@ -9,6 +9,13 @@ export const transcript = {
   "transcript.find": "Find in session",
   "transcript.image": "Image: {alt}",
 
+  "code.copy": "Copy code",
+  "code.copied": "Copied",
+  "code.copyFailed": "Could not copy",
+  "code.wrap": "Wrap long lines",
+  "code.label": "Code",
+  "code.labelled": "Code, {language}",
+
   "thinking.live": "Thinking {t}",
   "thinking.done": "Thought for {t}",
   "thinking.plain": "Thought",
