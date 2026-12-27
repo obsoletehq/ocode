@@ -1,0 +1,20 @@
+.prose { font-size: var(--fs-read); line-height: var(--lh-read); max-width: 90ch; overflow-wrap: anywhere; }
+.prose > * + * { margin-top: 0.75em; }
+.quiet { color: var(--fg-2); font-size: var(--fs-ui); }
+.raw { white-space: pre-wrap; }
+.prose h1, .prose h2 { font-size: var(--fs-h2); font-weight: var(--fw-strong); line-height: 1.35; margin-top: 1.2em; }
+.prose h3, .prose h4, .prose h5, .prose h6 { font-size: var(--fs-h3); font-weight: var(--fw-strong); line-height: 1.35; margin-top: 1.1em; }
+.prose > :first-child { margin-top: 0; }
+.prose ul { padding-left: 18px; list-style: disc; }
+.prose ol { padding-left: 22px; list-style: decimal; }
+.prose li + li { margin-top: 0.3em; }
+.prose li > ul, .prose li > ol, .prose li > p + p { margin-top: 0.3em; }
+.prose li::marker { color: var(--fg-3); }
+.prose blockquote { margin-inline: 0; padding-left: var(--s-3); border-left: 2px solid var(--line-strong); color: var(--fg-2); }
+.prose hr { border: 0; border-top: 1px solid var(--line); }
+.prose :not(pre) > code { font-size: 0.88em; background: var(--bg-hover); border-radius: var(--r-1); padding: 0.12em 0.36em; }
+.file { text-decoration: underline; text-decoration-color: var(--line-control); text-underline-offset: 3px; }
+.table { overflow-x: auto; }
+.table table { border-collapse: collapse; font-size: var(--fs-ui); }
+.table th, .table td { border: 1px solid var(--line); padding: var(--s-1) var(--s-3); text-align: left; vertical-align: top; overflow-wrap: normal; }
+.table th { font-weight: var(--fw-medium); background: var(--bg-raised); }
