@@ -697,14 +697,14 @@ menu opens but its items are disabled under "You can switch when this turn ends.
 | --- | --- | --- |
 | Plan | eye | Reads and searches. Changes nothing. |
 | Ask | question circle | Asks before every edit and command. |
-| Safe | shield | Edits this project freely. Asks before risky actions. |
+| Needs approval | shield | Edits run, risky actions wait for you. |
 | Bypass | open lock | Never asks. Deny rules still apply. |
 
 Applies at once, also mid-turn. **Bypass looks like an open fence**: the dock border is dashed in `--bypass-fg` and the mode button is filled with `--bypass-soft`. Nothing blinks,
 nothing is red, no banner. The colour is reserved for this mode. Switching to it the first time on a device opens a dialog: "Work without questions?", "ocode will run commands, edit files outside the
 project, push and use the network without asking. Deny rules still apply.", "Turn on bypass", "Cancel". Later switches are immediate. Pending approvals stay and must still be answered.
 
-`Shift+Tab` in the composer cycles plan, ask, safe, and bypass once it has been confirmed. The new mode is announced politely. Because this takes a standard key, `Tab` and `F6` always leave the
+`Shift+Tab` in the composer cycles plan, ask, approve, and bypass once it has been confirmed. The new mode is announced politely. Because this takes a standard key, `Tab` and `F6` always leave the
 composer, and a setting turns it off.
 
 ### 4.20 Project trust
@@ -854,7 +854,8 @@ keyboard layout.
 - Name the effect, then the object: "Push commits to a remote?" A button says what will happen and keeps its name in the toast: Restore files, Restored.
 - Errors say what happened and what to do. No apology, no "Oops", no exclamation marks.
 - The agent has no personality in the UI: no "I", no jokes in loading states. The product is `ocode`.
-- Permission modes are named as in the terminal: plan, ask, safe, bypass (as labels Plan, Ask, Safe, Bypass).
+- Permission modes have the ids plan, ask, approve, bypass and the labels Plan, Ask, Needs approval, Bypass. `approve` was called
+  `safe`; a `safe` from a server or a stored session is read as `approve`.
 - Commands, paths and config keys are written as they are typed. Model output and server messages are never rewritten.
 - Plurals through `Intl.PluralRules`, numbers and times through `Intl`.
 
@@ -884,7 +885,7 @@ keyboard layout.
 | Context | {p}% used / {a} of {b} / Auto-compact at / Auto-compact buffer / Free space / Compact now |
 | Context help | Older messages are summarised when the context reaches this point. A lower value uses less of your limit. |
 | Categories | Messages / MCP tools / System tools / System prompt / Skills / MCP server instructions |
-| Modes | Plan / Ask / Safe / Bypass |
+| Modes | Plan / Ask / Needs approval / Bypass |
 | Mode texts | see 4.19 |
 | Bypass dialog | Work without questions? / Turn on bypass / Cancel |
 | Restore | Restore files / Restored to before "{label}" / Undo |

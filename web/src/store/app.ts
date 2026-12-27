@@ -264,7 +264,7 @@ export function createApp(options: AppOptions): App {
       provider: "",
       model: "",
       effort: null,
-      mode: "safe",
+      mode: "approve",
       agent: null,
       updated_at: 0,
       message_count: 0,

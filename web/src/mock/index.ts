@@ -51,7 +51,7 @@ export function createMockBackend(
   let loggedIn = scenario !== "setup";
   let trusted = false;
   const settings: Record<string, SettingValue> = {
-    "policy.mode": "safe",
+    "policy.mode": "approve",
     "runtime.auto_compact": true,
     "runtime.auto_compact_tokens": 0,
     "runtime.compaction_trigger_ratio": 0.78,
@@ -195,7 +195,7 @@ export function createMockBackend(
       provider: typeof body.provider === "string" ? body.provider : "claude",
       model: typeof body.model === "string" ? body.model : "sonnet",
       effort: (body.effort as Summary["effort"]) ?? "high",
-      mode: (body.mode as Summary["mode"]) ?? "safe",
+      mode: (body.mode as Summary["mode"]) ?? "approve",
       agent: null,
       updated_at: now(),
       message_count: 0,
@@ -229,10 +229,10 @@ export function createMockBackend(
           project: { root: ORBIT, name: "orbit-api", branch: "main" },
           git: { available: true, reason: null, root: ORBIT, branch: "main", head: "4c2d9e1", upstream: null, ahead: 0, behind: 0, staged: 0, unstaged: 2, untracked: 1, conflicted: 0, operation: null, linked_worktree: false },
           providers: [{ name: "claude", dialect: "claude_cli" }],
-          modes: ["plan", "ask", "safe", "bypass"],
+          modes: ["plan", "ask", "approve", "bypass"],
           efforts: ["off", "low", "medium", "high", "max"],
           agents: [],
-          defaults: { provider: "claude", model: "sonnet", effort: "high", mode: "safe", auto_compact: true },
+          defaults: { provider: "claude", model: "sonnet", effort: "high", mode: "approve", auto_compact: true },
         },
       ];
     }

@@ -1,4 +1,5 @@
 import type { Api } from "../contract/client";
+import { parseWire } from "./wire";
 
 export class ApiError extends Error {
   constructor(
@@ -40,7 +41,7 @@ export function createApi(fetcher: Fetch, onUnauthorized: () => void = () => {})
       );
     }
     const text = await response.text();
-    return (text ? JSON.parse(text) : undefined) as T;
+    return (text ? parseWire(text) : undefined) as T;
   }
 
   const get = <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, undefined, signal);

@@ -1,4 +1,5 @@
 import type { ConnectionState } from "../contract/store";
+import { parseWire } from "./wire";
 
 /** The part of `WebSocket` the client uses, so that the mock can stand in. */
 export interface SocketLike {
@@ -67,7 +68,7 @@ export function connect(options: {
       if (typeof event.data !== "string") return;
       let message: unknown;
       try {
-        message = JSON.parse(event.data);
+        message = parseWire(event.data);
       } catch {
         return;
       }

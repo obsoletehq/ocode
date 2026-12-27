@@ -1,6 +1,6 @@
 /** The wire types of docs/API.md and the Rust types behind them. */
 
-export type PolicyMode = "plan" | "ask" | "safe" | "bypass";
+export type PolicyMode = "plan" | "ask" | "approve" | "bypass";
 export type Effort = "off" | "low" | "medium" | "high" | "max";
 export type AgentStop = "completed" | "max_steps" | "paused_budget" | "cancelled" | "awaiting_input" | "failed";
 export type ApprovalCategory =

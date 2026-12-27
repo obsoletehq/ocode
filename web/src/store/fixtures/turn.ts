@@ -32,7 +32,7 @@ export const start: SessionDetail = {
   provider: "claude",
   model: "sonnet",
   effort: "high",
-  mode: "safe",
+  mode: "approve",
   agent: null,
   updated_at: 1,
   message_count: 0,

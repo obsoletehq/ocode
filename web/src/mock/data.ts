@@ -31,7 +31,7 @@ function session(now: number, ago: number, seed: Seed): SessionDetail {
     provider: "claude",
     model: "sonnet",
     effort: "high",
-    mode: "safe",
+    mode: "approve",
     agent: null,
     updated_at: now - ago * 60_000,
     message_count: seed.items.length,
